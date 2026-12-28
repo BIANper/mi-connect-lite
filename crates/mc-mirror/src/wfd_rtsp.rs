@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::audio::AudioAccessUnit;
-use crate::ts_demux::{MediaAccessUnit, TsDemuxer, VideoAccessUnit, parse_rtp_packet};
+use crate::ts_demux::{
+    MediaAccessUnit, RtpReorderBuffer, TsDemuxer, VideoAccessUnit, parse_rtp_packet,
+};
 
 /// Idle iteration budget. Windows blocks in the RTSP TCP read for this slice
 /// before draining RTP, so keep it short there; the Unix path polls both
@@ -234,17 +236,21 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 #[cfg(unix)]
-fn wait_for_stream_data(tcp: &TcpStream, udp: &UdpSocket) -> io::Result<(bool, bool)> {
+fn wait_for_stream_data(
+    tcp: &TcpStream,
+    udp: &UdpSocket,
+    timeout: Duration,
+) -> io::Result<(bool, bool)> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let mut sockets = [
         PollFd::new(tcp, PollFlags::IN),
         PollFd::new(udp, PollFlags::IN),
     ];
-    let timeout = Timespec {
-        tv_sec: 0,
-        tv_nsec: i64::from(READ_SLICE.subsec_nanos()),
+    let ts = Timespec {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(0),
+        tv_nsec: i64::from(timeout.subsec_nanos()),
     };
-    match poll(&mut sockets, Some(&timeout)) {
+    match poll(&mut sockets, Some(&ts)) {
         // Let the TCP read report EOF or the socket error on HUP/ERR.
         Ok(_) => Ok((
             !sockets[0].revents().is_empty(),
@@ -253,6 +259,16 @@ fn wait_for_stream_data(tcp: &TcpStream, udp: &UdpSocket) -> io::Result<(bool, b
         Err(rustix::io::Errno::INTR) => Ok((false, false)),
         Err(error) => Err(error.into()),
     }
+}
+
+fn configure_udp_recv_buffer(udp_sock: &UdpSocket) -> usize {
+    let sock = socket2::SockRef::from(udp_sock);
+    for target in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_recv_buffer_size(target).is_ok() {
+            break;
+        }
+    }
+    sock.recv_buffer_size().unwrap_or(0)
 }
 
 /// Runs a blocking WFD RTSP/1.0 mirror receiver loop until `stop` becomes `true` or the
@@ -284,7 +300,7 @@ pub fn run_wfd_client_with_refresh(
     let udp_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
     udp_sock.set_nonblocking(true)?;
     // Absorb keyframe bursts while the previous frame is handed to the decoder.
-    let _ = socket2::SockRef::from(&udp_sock).set_recv_buffer_size(1024 * 1024);
+    let udp_rcvbuf = configure_udp_recv_buffer(&udp_sock);
     let udp_port = udp_sock.local_addr()?.port();
 
     let mut active_transport = if config.prefer_tcp_interleaved {
@@ -297,6 +313,7 @@ pub fn run_wfd_client_with_refresh(
 
     let mut reader = RtspReader::new();
     let mut demux = TsDemuxer::new();
+    let mut rtp_reorder = RtpReorderBuffer::new();
     let mut last_gap_request: Option<Instant> = None;
     let mut next_cseq = 1_u32;
     let mut session_id: Option<String> = None;
@@ -326,9 +343,11 @@ pub fn run_wfd_client_with_refresh(
         }
         if playing && let Some(sess) = session_id.as_deref() {
             let manual = refresh.swap(false, Ordering::Relaxed);
-            let lost_video = last_gap_request
-                .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
-                && demux.take_video_gap();
+            // Always consume `video_gap` so a suppressed gap during cooldown does not stay
+            // latched and fire a redundant IDR request long after playback recovered.
+            let had_gap = demux.take_video_gap();
+            let lost_video = had_gap
+                && last_gap_request.is_none_or(|at| at.elapsed() >= Duration::from_millis(800));
             if lost_video {
                 last_gap_request = Some(Instant::now());
                 eprintln!("<- WFD video continuity gap, requesting IDR");
@@ -357,7 +376,13 @@ pub fn run_wfd_client_with_refresh(
         }
 
         #[cfg(unix)]
-        let (tcp_ready, udp_ready) = wait_for_stream_data(&tcp, &udp_sock)?;
+        let poll_timeout = if rtp_reorder.has_pending() {
+            Duration::from_millis(2)
+        } else {
+            READ_SLICE
+        };
+        #[cfg(unix)]
+        let (tcp_ready, udp_ready) = wait_for_stream_data(&tcp, &udp_sock, poll_timeout)?;
         #[cfg(not(unix))]
         let (tcp_ready, udp_ready) = (true, true);
         if tcp_ready {
@@ -544,7 +569,7 @@ pub fn run_wfd_client_with_refresh(
                         pending_method = Some("PLAY".to_owned());
                         play_sent = true;
                     } else if method == "PLAY" {
-                        eprintln!("<- WFD PLAY {status}");
+                        eprintln!("<- WFD PLAY {status} (udp_rcvbuf={udp_rcvbuf}B)");
                         if matches!(active_transport, RtpTransport::UdpUnicast { .. })
                             && let Some(p) = server_rtp_port
                         {
@@ -585,11 +610,30 @@ pub fn run_wfd_client_with_refresh(
             );
         }
 
+        let mut forward_ordered = |packets: Vec<Vec<u8>>| {
+            for ordered in packets {
+                if config.emit_raw_ts {
+                    let ts =
+                        parse_rtp_packet(&ordered).map_or(ordered.as_slice(), |rtp| rtp.payload);
+                    if !ts.is_empty() {
+                        on_event(WfdEvent::TransportStream(ts.to_vec()));
+                    }
+                }
+                emit_media(
+                    demux.push_media_packet(&ordered),
+                    &mut first_frame_logged,
+                    &mut first_audio_logged,
+                    &mut on_event,
+                );
+            }
+        };
+
         if !udp_ready {
+            forward_ordered(rtp_reorder.drain_expired(Instant::now()));
             continue;
         }
         // Bound the drain so a burst of RTP cannot starve RTSP control or teardown.
-        for _ in 0..64 {
+        for _ in 0..256 {
             match udp_sock.recv_from(&mut udp_buf) {
                 Ok((len, from)) if len > 0 => {
                     if !udp_media_logged {
@@ -600,23 +644,12 @@ pub fn run_wfd_client_with_refresh(
                             &udp_buf[..head_len]
                         );
                     }
-                    if config.emit_raw_ts {
-                        let pkt = &udp_buf[..len];
-                        let ts = parse_rtp_packet(pkt).map_or(pkt, |rtp| rtp.payload);
-                        if !ts.is_empty() {
-                            on_event(WfdEvent::TransportStream(ts.to_vec()));
-                        }
-                    }
-                    emit_media(
-                        demux.push_media_packet(&udp_buf[..len]),
-                        &mut first_frame_logged,
-                        &mut first_audio_logged,
-                        &mut on_event,
-                    );
+                    forward_ordered(rtp_reorder.push(&udp_buf[..len], Instant::now()));
                 }
                 Ok(_) | Err(_) => break,
             }
         }
+        forward_ordered(rtp_reorder.drain_expired(Instant::now()));
     }
 
     if let Some(sess) = session_id {
@@ -956,7 +989,10 @@ mod tests {
         let source = UdpSocket::bind("127.0.0.1:0").unwrap();
         source.send_to(b"RTP", udp.local_addr().unwrap()).unwrap();
 
-        assert_eq!(wait_for_stream_data(&tcp, &udp).unwrap(), (false, true));
+        assert_eq!(
+            wait_for_stream_data(&tcp, &udp, READ_SLICE).unwrap(),
+            (false, true)
+        );
     }
 
     fn await_rtsp_cseq(

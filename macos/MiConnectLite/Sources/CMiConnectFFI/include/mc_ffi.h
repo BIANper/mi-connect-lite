@@ -376,6 +376,13 @@ int32_t mc_mirror_touch_reconcile(
     McMirrorHandle *handle, const uint64_t *live_host_ids, size_t count);
 
 /**
+ * Pushes locally observed UTF-8 clipboard text into an active mirror session
+ * (used when `external_clipboard` is enabled to avoid subprocess polling).
+ * Returns 0 on success or -1 on invalid handle/string or disconnection.
+ */
+int32_t mc_mirror_push_clipboard_text(McMirrorHandle *handle, const char *text_utf8);
+
+/**
  * Sends a navigation command (`command_type`: 0=Home, 1=Back, 2=Menu).
  * Returns 0 on success or -1 on invalid handle/command.
  */

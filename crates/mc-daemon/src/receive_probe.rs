@@ -1132,6 +1132,7 @@ fn query_notification_apps(
         inbox_dir: None,
         on_file_received: None,
         sync_clipboard: false,
+        external_clipboard: false,
     };
     std::thread::spawn(move || {
         let recent = crate::native_mirror::query_recent(&opts).unwrap_or_else(|err| {

@@ -2393,6 +2393,7 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             inbox_dir: None,
             on_file_received: None,
             sync_clipboard: false,
+            external_clipboard: false,
         },
         &stop,
         None,

@@ -441,6 +441,7 @@ mod ui_tests {
             inbox_dir: None,
             on_file_received: None,
             sync_clipboard: false,
+            external_clipboard: false,
         }
     }
 

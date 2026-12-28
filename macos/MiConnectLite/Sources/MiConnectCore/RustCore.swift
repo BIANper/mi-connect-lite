@@ -667,7 +667,7 @@ public enum RustCore {
         }
     }
 
-    static func hasSensitivePasteboardType(_ types: [String]) -> Bool {
+    public static func hasSensitivePasteboardType(_ types: [String]) -> Bool {
         struct Request: Encodable {
             let operation = "has_sensitive_type"
             let types: [String]
@@ -1568,6 +1568,10 @@ public struct MirrorStartOptions: Encodable, Sendable {
     /// Whether this cast primary should also carry UniversalClipboard over its
     /// own same-account `00150323` Mesh.
     public let syncClipboard: Bool
+    /// When true, the macOS host monitors `NSPasteboard.general.changeCount`
+    /// in-process and pushes changes via `pushClipboardText(_:)` instead of
+    /// polling `/usr/bin/pbpaste` in Rust every 80 ms.
+    public let externalClipboard: Bool
 
     enum CodingKeys: String, CodingKey {
         case target
@@ -1578,6 +1582,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         case trustRsaPubPKCS1Hex = "trust_rsa_pub_pkcs1_hex"
         case touchIdAvailable = "touch_id_available"
         case syncClipboard = "sync_clipboard"
+        case externalClipboard = "external_clipboard"
     }
 
     public init(
@@ -1588,7 +1593,8 @@ public struct MirrorStartOptions: Encodable, Sendable {
         useAccount: Bool = true,
         trustRsaPubPKCS1Hex: String? = nil,
         touchIdAvailable: Bool = false,
-        syncClipboard: Bool = false
+        syncClipboard: Bool = false,
+        externalClipboard: Bool = false
     ) {
         self.target = target
         self.deviceName = deviceName
@@ -1598,6 +1604,7 @@ public struct MirrorStartOptions: Encodable, Sendable {
         self.trustRsaPubPKCS1Hex = trustRsaPubPKCS1Hex
         self.touchIdAvailable = touchIdAvailable
         self.syncClipboard = syncClipboard
+        self.externalClipboard = externalClipboard
     }
 }
 
@@ -1988,6 +1995,15 @@ public final class ManagedMirrorSession: @unchecked Sendable {
                 _ = liveHostIds.withUnsafeBufferPointer {
                     mc_mirror_touch_reconcile(ptr, $0.baseAddress, $0.count)
                 }
+            }
+        }
+    }
+
+    public func pushClipboardText(_ text: String) {
+        guard !text.isEmpty else { return }
+        withHandle(default: ()) { ptr in
+            text.withCString { cStr in
+                _ = mc_mirror_push_clipboard_text(ptr, cStr)
             }
         }
     }

@@ -81,6 +81,11 @@ pub struct MirrorOptions {
     /// Whether this mirror session should exchange clipboard text with the
     /// phone over the cast channel's `ProtoClipboard` messages.
     pub sync_clipboard: bool,
+    /// When `true`, local clipboard changes are pushed by the host process via
+    /// [`MirrorInputCommand::PushClipboardText`] instead of polling
+    /// `SystemPasteboard` inside the mirror control loop (avoids spawning
+    /// `/usr/bin/pbpaste` every 80 ms on macOS).
+    pub external_clipboard: bool,
 }
 
 /// File descriptor carried by a cross-device drag-and-drop operation.
@@ -294,6 +299,9 @@ pub enum MirrorInputCommand {
         /// Optional inline UTF-8 text payload.
         text: Option<String>,
     },
+    /// Local clipboard text observed by the host application (e.g. macOS
+    /// `NSPasteboard.general.changeCount`) for echo-safe forwarding to the phone.
+    PushClipboardText(String),
 }
 
 /// Asynchronous mirror controller used by macOS UI (`mc-ffi`).
@@ -951,6 +959,7 @@ fn run_mirror_with_audio(
         }
 
         if got_config
+            && !options.external_clipboard
             && last_clipboard_poll.elapsed() >= Duration::from_millis(80)
             && let Some(bridge) = clipboard.as_mut()
         {
@@ -1000,6 +1009,23 @@ fn run_mirror_with_audio(
                             rsa_pub_pkcs1_hex.as_deref(),
                             touch_id_available,
                         );
+                    }
+                    MirrorInputCommand::PushClipboardText(text) => {
+                        if got_config
+                            && let Some(bridge) = clipboard.as_mut()
+                            && bridge.push_local_text(&text).is_some()
+                        {
+                            let message = ProtoClipboard::from_text(
+                                active_session_id,
+                                active_screen_id,
+                                &text,
+                            );
+                            send_control(&mut channel, MSG_CLIPBOARD, &message.encode())?;
+                            println!(
+                                "-> mirror clipboard sent to phone ({} chars)",
+                                text.chars().count()
+                            );
+                        }
                     }
                     other => {
                         match &other {
@@ -1247,7 +1273,8 @@ fn dispatch_input(
         }
         MirrorInputCommand::ResizeApplication { .. }
         | MirrorInputCommand::SubmitTrustResponse { .. }
-        | MirrorInputCommand::UpdateTrustCapability { .. } => Ok(()),
+        | MirrorInputCommand::UpdateTrustCapability { .. }
+        | MirrorInputCommand::PushClipboardText(_) => Ok(()),
     }
 }
 

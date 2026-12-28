@@ -111,9 +111,16 @@ public enum MirrorVideoParser {
     }
 }
 
-// The renderer supports background enqueues. Serialize its use with session changes and flushes.
+// Decouples Annex-B parsing and VideoToolbox submission onto a dedicated serial
+// queue so UDP RTP reception never stalls behind CoreMedia/decoder work.
 final class MirrorVideoRenderer: @unchecked Sendable {
-    private let lock = NSLock()
+    private static let maxPendingFrames = 8
+
+    private let queue = DispatchQueue(label: "mcl.mirror.video", qos: .userInteractive)
+    private let intake = NSLock()
+    private var activeStreamID: UUID?
+    private var pendingFrames = 0
+
     private let renderer: AVSampleBufferVideoRenderer
     private var streamID: UUID?
 
@@ -125,6 +132,7 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     private var fallbackFrameIndex: Int64 = 0
     private var decoderBusySince: TimeInterval?
     private var refreshAtNextKeyframe = false
+    private var loggedCurrentFailure = false
 
     @MainActor
     init(displayLayer: AVSampleBufferDisplayLayer) {
@@ -132,18 +140,55 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     }
 
     func begin(streamID: UUID) {
-        lock.withLock { self.streamID = streamID }
+        intake.withLock {
+            activeStreamID = streamID
+        }
+        queue.async {
+            self.streamID = streamID
+            self.loggedCurrentFailure = false
+        }
     }
 
     func refreshAfterUnlock() {
-        lock.withLock { refreshAtNextKeyframe = true }
+        queue.async {
+            self.refreshAtNextKeyframe = true
+        }
     }
 
     func enqueue(annexB: Data, codec: MirrorCodec, pts90kHz: UInt64?, isKeyframe: Bool, streamID: UUID) {
-        let parsed = MirrorVideoParser.parseAccessUnit(annexB, codec: codec)
-        lock.lock()
-        defer { lock.unlock() }
+        let accepted: Bool = intake.withLock {
+            guard activeStreamID == streamID else { return false }
+            if !isKeyframe && pendingFrames >= Self.maxPendingFrames {
+                return false
+            }
+            pendingFrames += 1
+            return true
+        }
+        guard accepted else { return }
+
+        queue.async {
+            defer {
+                self.intake.withLock { self.pendingFrames -= 1 }
+            }
+            self.processFrame(
+                annexB: annexB,
+                codec: codec,
+                pts90kHz: pts90kHz,
+                isKeyframe: isKeyframe,
+                streamID: streamID
+            )
+        }
+    }
+
+    private func processFrame(
+        annexB: Data,
+        codec: MirrorCodec,
+        pts90kHz: UInt64?,
+        isKeyframe: Bool,
+        streamID: UUID
+    ) {
         guard self.streamID == streamID else { return }
+        let parsed = MirrorVideoParser.parseAccessUnit(annexB, codec: codec)
         if activeCodec != codec {
             activeCodec = codec
             formatDescription = nil
@@ -175,11 +220,18 @@ final class MirrorVideoRenderer: @unchecked Sendable {
             renderer.flush(removingDisplayedImage: false)
             refreshAtNextKeyframe = false
             decoderBusySince = nil
+            loggedCurrentFailure = false
         } else if renderer.status == .failed {
+            if !loggedCurrentFailure {
+                loggedCurrentFailure = true
+                let errText = renderer.error?.localizedDescription ?? "unknown"
+                print("<- MirrorRenderer status=.failed error=\(errText)")
+            }
             guard isKeyframe else { return }
             renderer.flush(removingDisplayedImage: false)
             decoderBusySince = nil
             refreshAtNextKeyframe = false
+            loggedCurrentFailure = false
         } else if renderer.isReadyForMoreMediaData {
             decoderBusySince = nil
         } else {
@@ -206,18 +258,22 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     }
 
     func reset() {
-        lock.withLock {
-            guard streamID != nil else { return }
-            streamID = nil
-            renderer.flush(removingDisplayedImage: true)
-            activeCodec = nil
-            formatDescription = nil
-            cachedVps = []
-            cachedSps = []
-            cachedPps = []
-            fallbackFrameIndex = 0
-            decoderBusySince = nil
-            refreshAtNextKeyframe = false
+        intake.withLock {
+            activeStreamID = nil
+        }
+        queue.async {
+            guard self.streamID != nil else { return }
+            self.streamID = nil
+            self.renderer.flush(removingDisplayedImage: true)
+            self.activeCodec = nil
+            self.formatDescription = nil
+            self.cachedVps = []
+            self.cachedSps = []
+            self.cachedPps = []
+            self.fallbackFrameIndex = 0
+            self.decoderBusySince = nil
+            self.refreshAtNextKeyframe = false
+            self.loggedCurrentFailure = false
         }
     }
 

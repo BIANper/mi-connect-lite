@@ -108,6 +108,14 @@ impl ServiceState {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct MirrorClipboardOptions {
+    #[serde(default)]
+    sync_clipboard: bool,
+    #[serde(default)]
+    external_clipboard: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct MirrorStartRequest {
     #[serde(default)]
@@ -124,8 +132,8 @@ struct MirrorStartRequest {
     trust_rsa_pub_pkcs1_hex: Option<String>,
     #[serde(default)]
     touch_id_available: bool,
-    #[serde(default)]
-    sync_clipboard: bool,
+    #[serde(flatten)]
+    clipboard: MirrorClipboardOptions,
 }
 
 fn default_mirror_width() -> u32 {
@@ -1553,7 +1561,8 @@ fn parse_mirror_options(raw: &str) -> Result<MirrorOptions, String> {
         touch_id_available: req.touch_id_available,
         inbox_dir: None,
         on_file_received: None,
-        sync_clipboard: req.sync_clipboard,
+        sync_clipboard: req.clipboard.sync_clipboard,
+        external_clipboard: req.clipboard.external_clipboard,
     })
 }
 
@@ -3037,6 +3046,41 @@ mod capi {
         0
     }
 
+    /// Pushes locally observed UTF-8 clipboard text into an active mirror session
+    /// without polling `SystemPasteboard` in Rust.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    /// `text_utf8` must be a valid NUL-terminated UTF-8 string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_push_clipboard_text(
+        handle: *mut McMirrorHandle,
+        text_utf8: *const c_char,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        if text_utf8.is_null() {
+            return -1;
+        }
+        // SAFETY: caller guarantees `text_utf8` is a valid NUL-terminated UTF-8 string.
+        let Ok(text) = (unsafe { read_c_str(text_utf8, "text_utf8") }) else {
+            return -1;
+        };
+        if text.is_empty() {
+            return 0;
+        }
+        if handle
+            .controller
+            .send_input(MirrorInputCommand::PushClipboardText(text.to_owned()))
+        {
+            0
+        } else {
+            -1
+        }
+    }
+
     /// Sends a navigation button command (`0=Home`, `1=Back`, `2=Menu`).
     ///
     /// # Safety
@@ -3802,6 +3846,10 @@ mod tests {
         );
         assert_eq!(
             unsafe { mc_mirror_touch_reconcile(std::ptr::null_mut(), std::ptr::null(), 0) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_push_clipboard_text(std::ptr::null_mut(), std::ptr::null()) },
             -1
         );
         assert_eq!(

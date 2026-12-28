@@ -2086,6 +2086,7 @@ impl RootView {
                 reporting_service.report_received_file(path, name, bytes);
             })),
             sync_clipboard,
+            external_clipboard: false,
         })
     }
 
