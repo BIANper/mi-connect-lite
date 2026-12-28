@@ -22,6 +22,7 @@ mod mirror;
 mod screenshot;
 mod service;
 mod settings;
+mod touch;
 mod tray;
 mod trust;
 mod ui;

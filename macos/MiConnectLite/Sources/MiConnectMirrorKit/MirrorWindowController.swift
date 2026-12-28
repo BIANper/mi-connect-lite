@@ -5,6 +5,215 @@ import MiConnectCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Direct touchscreen recognizer required by macOS 27's gesture pipeline.
+///
+/// AppKit routes `.direct` screen contacts (built-in touch displays, Sidecar,
+/// and HID touchscreens) through `NSGestureRecognizer` rather than `NSView`'s
+/// legacy `touchesBegan/Moved/Ended` responder methods. Reconciling against
+/// `.touching` on every callback ensures a dropped `ended` event can never
+/// leave trackpad input blocked.
+@MainActor
+final class MirrorDirectTouchGestureRecognizer: NSGestureRecognizer {
+    enum Phase: Int32 {
+        case down = 0
+        case move = 1
+        case up = 2
+        case cancelAll = 3
+    }
+
+    var onTouchEvent: ((Phase, UInt64, NSPoint) -> Void)?
+    var onReconcile: (([UInt64]) -> Void)?
+    var canAcceptTouch: ((NSPoint) -> Bool)?
+
+    private var activeContacts: [(identity: AnyObject, id: UInt64, point: NSPoint)] = []
+    private var nextHostId: UInt64 = 1
+    private var moveCountForCurrentGesture = 0
+
+    var hasActiveTouches: Bool { !activeContacts.isEmpty }
+    var activeTouchCount: Int { activeContacts.count }
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        allowedTouchTypes = [.direct]
+        delaysPrimaryMouseButtonEvents = true
+        delaysSecondaryMouseButtonEvents = true
+        delaysOtherMouseButtonEvents = true
+        delaysMagnificationEvents = true
+        delaysRotationEvents = true
+        if self.target == nil && self.action == nil {
+            self.target = self
+            self.action = #selector(handleSelfAction(_:))
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleSelfAction(_ sender: NSGestureRecognizer) {}
+
+    override func canPrevent(_ preventedGestureRecognizer: NSGestureRecognizer) -> Bool {
+        true
+    }
+
+    override func canBePrevented(by preventingGestureRecognizer: NSGestureRecognizer) -> Bool {
+        false
+    }
+
+    override func shouldRequireFailure(of otherGestureRecognizer: NSGestureRecognizer) -> Bool {
+        false
+    }
+
+    override func shouldBeRequiredToFail(by otherGestureRecognizer: NSGestureRecognizer) -> Bool {
+        // Prevent competing direct-touch recognizers from racing and resetting this stream.
+        otherGestureRecognizer.allowedTouchTypes.contains(.direct)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if activeContacts.isEmpty {
+            state = .failed
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        if activeContacts.isEmpty {
+            state = .failed
+        }
+    }
+
+    override func rotate(with event: NSEvent) {
+        if activeContacts.isEmpty {
+            state = .failed
+        }
+    }
+
+    override func location(in view: NSView?) -> NSPoint {
+        guard !activeContacts.isEmpty else { return .zero }
+        let sum = activeContacts.reduce(NSPoint.zero) { acc, item in
+            NSPoint(x: acc.x + item.point.x, y: acc.y + item.point.y)
+        }
+        let average = NSPoint(
+            x: sum.x / CGFloat(activeContacts.count),
+            y: sum.y / CGFloat(activeContacts.count)
+        )
+        guard let host = self.view else { return average }
+        return view.map { host.convert(average, to: $0) } ?? host.convert(average, to: nil)
+    }
+
+    private func contactIndex(for touch: NSTouch) -> Int? {
+        activeContacts.firstIndex { $0.identity.isEqual(touch.identity) }
+    }
+
+    private func reconcile(with event: NSEvent, in host: NSView) {
+        guard !activeContacts.isEmpty else { return }
+        let touching = event.touches(matching: .touching, in: host).filter { $0.type == .direct }
+        var liveIds: [UInt64] = []
+        var removedCount = 0
+        activeContacts.removeAll { contact in
+            if touching.contains(where: { contact.identity.isEqual($0.identity) }) {
+                liveIds.append(contact.id)
+                return false
+            }
+            removedCount += 1
+            return true
+        }
+        if removedCount > 0 {
+            print("-> Mirror direct touch reconcile dropped \(removedCount) stale contact(s), live=\(liveIds.count)")
+        }
+        onReconcile?(liveIds)
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        guard let host = view else { return }
+        reconcile(with: event, in: host)
+        for touch in event.touches(matching: .began, in: host) where touch.type == .direct {
+            let location = touch.location(in: host)
+            guard canAcceptTouch?(location) ?? true, contactIndex(for: touch) == nil else {
+                continue
+            }
+            let id = nextHostId
+            nextHostId &+= 1
+            if nextHostId == 0 { nextHostId = 1 }
+            let identity = touch.identity as AnyObject
+            activeContacts.append((identity: identity, id: id, point: location))
+            print("-> Mirror direct touch down id=\(id) active=\(activeContacts.count) pt=(\(Int(location.x)),\(Int(location.y)))")
+            onTouchEvent?(.down, id, location)
+        }
+        if !activeContacts.isEmpty {
+            let before = state.rawValue
+            state = state == .possible ? .began : .changed
+            let after = state.rawValue
+            if before != after {
+                print("-> Mirror direct touch state \(before)->\(after) active=\(activeContacts.count)")
+            }
+        }
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        guard let host = view else { return }
+        for touch in event.touches(matching: .began, in: host) where touch.type == .direct {
+            guard contactIndex(for: touch) == nil else { continue }
+            let location = touch.location(in: host)
+            guard canAcceptTouch?(location) ?? true else { continue }
+            let id = nextHostId
+            nextHostId &+= 1
+            if nextHostId == 0 { nextHostId = 1 }
+            activeContacts.append((identity: touch.identity as AnyObject, id: id, point: location))
+            print("-> Mirror direct touch down(in-move) id=\(id) active=\(activeContacts.count)")
+            onTouchEvent?(.down, id, location)
+        }
+        for touch in event.touches(matching: .moved, in: host) where touch.type == .direct {
+            guard let index = contactIndex(for: touch) else { continue }
+            let location = touch.location(in: host)
+            activeContacts[index].point = location
+            moveCountForCurrentGesture += 1
+            onTouchEvent?(.move, activeContacts[index].id, location)
+        }
+        reconcile(with: event, in: host)
+        state = activeContacts.isEmpty ? .ended : .changed
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        guard let host = view else { return }
+        for touch in event.touches(matching: .ended, in: host) where touch.type == .direct {
+            guard let index = contactIndex(for: touch) else { continue }
+            let contact = activeContacts.remove(at: index)
+            let location = touch.location(in: host)
+            print("-> Mirror direct touch up id=\(contact.id) active=\(activeContacts.count) moves=\(moveCountForCurrentGesture) pt=(\(Int(location.x)),\(Int(location.y)))")
+            onTouchEvent?(.up, contact.id, location)
+        }
+        reconcile(with: event, in: host)
+        if activeContacts.isEmpty {
+            moveCountForCurrentGesture = 0
+            state = .ended
+        } else {
+            state = .changed
+        }
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        print("-> Mirror direct touch cancelled active=\(activeContacts.count) moves=\(moveCountForCurrentGesture)")
+        moveCountForCurrentGesture = 0
+        cancelAll()
+        state = .cancelled
+    }
+
+    override func reset() {
+        if !activeContacts.isEmpty {
+            print("-> Mirror direct touch reset dropped \(activeContacts.count) active contact(s) state=\(state.rawValue) moves=\(moveCountForCurrentGesture)")
+        }
+        moveCountForCurrentGesture = 0
+        cancelAll()
+        super.reset()
+    }
+
+    func cancelAll() {
+        guard !activeContacts.isEmpty else { return }
+        activeContacts.removeAll()
+        onTouchEvent?(.cancelAll, 0, .zero)
+    }
+}
+
 @MainActor
 private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClient, NSDraggingSource {
     let displayLayer = AVSampleBufferDisplayLayer()
@@ -15,6 +224,8 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
     var onTouch: ((MirrorTouchAction, Int32, Int32) -> Void)?
     var onTouchFrame: ((UInt32, [MirrorTouchPoint]) -> Void)?
+    var onDirectTouch: ((Int32, UInt64, Int32, Int32) -> Void)?
+    var onReconcileDirectTouches: (([UInt64]) -> Void)?
     var onMouse: ((MirrorMouseAction, Int32, Int32, Int32) -> Void)?
     var onCommand: ((MirrorCommandType, Bool) -> Void)?
     var onKey: ((Int32, Int32, Bool, String?) -> Void)?
@@ -50,7 +261,8 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     private var trackpadTransform: MirrorTrackpadTransform?
     private var lastTransformPoints: [MirrorTouchPoint] = []
     private var wheelRemainder = NSPoint.zero
-    private var directTouches: [(touch: NSTouch, point: MirrorTouchPoint)] = []
+    private let directTouchRecognizer = MirrorDirectTouchGestureRecognizer(target: nil, action: nil)
+    private var lastDirectTouchEnd: (time: TimeInterval, location: NSPoint)?
 
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -58,11 +270,31 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        allowedTouchTypes = [.direct, .indirect]
+        // Route indirect trackpad touches to NSView responder methods, and
+        // direct touchscreen contacts through MirrorDirectTouchGestureRecognizer
+        // (macOS 27's required direct-touch pipeline).
+        allowedTouchTypes = [.indirect]
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *) {
+            exclusiveGestureBehavior = .exclusive
+        }
+        #endif
+        let touchNative = Bundle.main.object(forInfoDictionaryKey: "NSIsTouchNative") ?? "nil"
+        print("-> MirrorCanvasNSView init NSIsTouchNative=\(touchNative)")
+        directTouchRecognizer.canAcceptTouch = { [weak self] location in
+            self?.videoRect.contains(location) ?? false
+        }
+        directTouchRecognizer.onTouchEvent = { [weak self] phase, hostId, location in
+            self?.handleDirectTouch(phase: phase, hostId: hostId, location: location)
+        }
+        directTouchRecognizer.onReconcile = { [weak self] liveIds in
+            self?.onReconcileDirectTouches?(liveIds)
+        }
+        addGestureRecognizer(directTouchRecognizer)
         let magnification = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnification(_:)))
         let rotation = NSRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
         for recognizer in [magnification, rotation] as [NSGestureRecognizer] {
-            // Forward direct touchscreen contacts through touchesBegan/Moved/Ended.
+            // Keep pinch/rotation recognizers dedicated to indirect trackpad input.
             recognizer.allowedTouchTypes = []
             addGestureRecognizer(recognizer)
         }
@@ -138,15 +370,28 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard directTouches.isEmpty, mousePoint == nil else { return }
+        guard !directTouchRecognizer.hasActiveTouches else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        if let lastEnd = lastDirectTouchEnd,
+           ProcessInfo.processInfo.systemUptime - lastEnd.time < 0.2,
+           hypot(location.x - lastEnd.location.x, location.y - lastEnd.location.y) <= 28
+        {
+            print("-> Mirror mouseDown suppressed (duplicate after direct touch up)")
+            return
+        }
+        if let previous = mousePoint {
+            // Recover from a missed mouseUp / mouseCancelled instead of locking out input.
+            onMouse?(.leftUp, previous.x, previous.y, 0)
+            mousePoint = nil
+        }
         finishTrackpadTouch(.cancel)
         finishTrackpadTransform(cancelled: true)
         window?.makeFirstResponder(self)
-        let location = convert(event.locationInWindow, from: nil)
         guard let point = phonePoint(location) else { return }
         lastClickPointInView = location
         lastMouseEvent = event
         mousePoint = point
+        print("-> Mirror mouseDown pt=(\(point.x),\(point.y)) subtype=\(event.subtype.rawValue) ts=\(event.timestamp) directActive=\(directTouchRecognizer.activeTouchCount)")
         onMouse?(.leftDown, point.x, point.y, 0)
     }
 
@@ -163,6 +408,12 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         let point = phonePoint(convert(event.locationInWindow, from: nil)) ?? previous
         mousePoint = nil
         onMouse?(.leftUp, point.x, point.y, 0)
+    }
+
+    override func mouseCancelled(with event: NSEvent) {
+        guard let previous = mousePoint else { return }
+        mousePoint = nil
+        onMouse?(.leftUp, previous.x, previous.y, 0)
     }
 
     // MARK: - NSDraggingDestination (Mac -> Phone drag-in)
@@ -340,9 +591,12 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard mousePoint == nil, directTouches.isEmpty else { return }
+        guard mousePoint == nil, !directTouchRecognizer.hasActiveTouches else { return }
         let location = convert(event.locationInWindow, from: nil)
         if event.hasPreciseScrollingDeltas && (!event.phase.isEmpty || !event.momentumPhase.isEmpty) {
+            if event.phase.contains(.began) {
+                print("-> Mirror scrollWheel(precise) began subtype=\(event.subtype.rawValue) ts=\(event.timestamp) directActive=\(directTouchRecognizer.activeTouchCount)")
+            }
             guard trackpadTransform == nil, !capturesDockSwipe, !trackpadNavigation.isTracking else { return }
             handleTrackpadScroll(event, location: location)
             return
@@ -426,7 +680,7 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             let location = recognizer.location(in: self)
             guard activeTransformRecognizer == nil, onTouchFrame != nil, mousePoint == nil,
                   !capturesDockSwipe, !trackpadNavigation.isTracking,
-                  directTouches.isEmpty, videoRect.contains(location), let anchor = phonePoint(location)
+                  !directTouchRecognizer.hasActiveTouches, videoRect.contains(location), let anchor = phonePoint(location)
             else { return }
 
             finishTrackpadTouch(.cancel)
@@ -469,51 +723,46 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         lastTransformPoints = []
     }
 
+    private func handleDirectTouch(
+        phase: MirrorDirectTouchGestureRecognizer.Phase,
+        hostId: UInt64,
+        location: NSPoint
+    ) {
+        if phase == .cancelAll {
+            onDirectTouch?(phase.rawValue, 0, 0, 0)
+            return
+        }
+        if phase == .up {
+            lastDirectTouchEnd = (ProcessInfo.processInfo.systemUptime, location)
+        }
+        if phase == .down && directTouchRecognizer.activeTouchCount == 1 {
+            cancelPointerInput(includeDirectTouches: false)
+            window?.makeFirstResponder(self)
+            lastClickPointInView = location
+        }
+        guard let point = phonePoint(location) else {
+            if phase == .up {
+                onReconcileDirectTouches?([])
+            }
+            return
+        }
+        onDirectTouch?(phase.rawValue, hostId, point.x, point.y)
+    }
+
     override func touchesBegan(with event: NSEvent) {
         updateTrackpadNavigation(event)
-        updateDirectTouchLocations(event)
-        for touch in event.touches(matching: .began, in: self) where touch.type == .direct {
-            let location = touch.location(in: self)
-            guard videoRect.contains(location), directTouchIndex(touch) == nil,
-                  let id = (0..<32).first(where: { candidate in
-                      !directTouches.contains(where: { $0.point.id == candidate })
-                  }),
-                  let point = phonePoint(location, id: id)
-            else { continue }
-
-            if directTouches.isEmpty {
-                cancelPointerInput()
-                window?.makeFirstResponder(self)
-                lastClickPointInView = location
-            }
-            let index = UInt32(directTouches.count)
-            directTouches.append((touch, point))
-            sendDirectTouchAction(index == 0 ? 0 : 5 | (index << 8))
-        }
     }
 
     override func touchesMoved(with event: NSEvent) {
         updateTrackpadNavigation(event)
-        guard !directTouches.isEmpty, updateDirectTouchLocations(event) else { return }
-        sendDirectTouchAction(2)
     }
 
     override func touchesEnded(with event: NSEvent) {
         updateTrackpadNavigation(event)
-        updateDirectTouchLocations(event)
-        for touch in event.touches(matching: .ended, in: self) where touch.type == .direct {
-            guard let index = directTouchIndex(touch) else { continue }
-            sendDirectTouchAction(directTouches.count == 1 ? 1 : 6 | (UInt32(index) << 8))
-            directTouches.remove(at: index)
-        }
     }
 
     override func touchesCancelled(with event: NSEvent) {
         updateTrackpadNavigation(event)
-        guard !directTouches.isEmpty else { return }
-        updateDirectTouchLocations(event)
-        sendDirectTouchAction(3)
-        directTouches.removeAll()
     }
 
     private func updateTrackpadNavigation(_ event: NSEvent) {
@@ -530,28 +779,6 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
             finishTrackpadTransform(cancelled: true)
         }
         if let command { sendNavigation(command) }
-    }
-
-    private func directTouchIndex(_ touch: NSTouch) -> Int? {
-        directTouches.firstIndex { $0.touch.identity.isEqual(touch.identity) }
-    }
-
-    @discardableResult
-    private func updateDirectTouchLocations(_ event: NSEvent) -> Bool {
-        var moved = false
-        for touch in event.touches(matching: .any, in: self) where touch.type == .direct {
-            guard let index = directTouchIndex(touch),
-                  let point = phonePoint(touch.location(in: self), id: directTouches[index].point.id)
-            else { continue }
-            let previous = directTouches[index].point
-            moved = moved || previous.x != point.x || previous.y != point.y
-            directTouches[index].point = point
-        }
-        return moved
-    }
-
-    private func sendDirectTouchAction(_ action: UInt32) {
-        onTouchFrame?(action, directTouches.map(\.point))
     }
 
     func beginDockSwipe(fingerCount: Int?) -> Bool {
@@ -585,17 +812,17 @@ private final class MirrorCanvasNSView: NSView, @preconcurrency NSTextInputClien
         onCommand?(command, false)
     }
 
-    func cancelPointerInput() {
+    func cancelPointerInput(includeDirectTouches: Bool = true) {
         endDockSwipe()
         if let point = mousePoint {
-            onTouch?(.cancel, point.x, point.y)
+            // Release the matching ProtoMouse button rather than injecting a touch cancel.
+            onMouse?(.leftUp, point.x, point.y, 0)
             mousePoint = nil
         }
         finishTrackpadTouch(.cancel)
         finishTrackpadTransform(cancelled: true)
-        if !directTouches.isEmpty {
-            sendDirectTouchAction(3)
-            directTouches.removeAll()
+        if includeDirectTouches {
+            directTouchRecognizer.cancelAll()
         }
         wheelRemainder = .zero
     }
@@ -832,6 +1059,38 @@ public enum MirrorWindowLayout {
 private final class MirrorWindowDragView: NSView {
     private var dragStart: (cursor: NSPoint, origin: NSPoint)?
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        // NSIsTouchNative disables mouse emulation for custom views, so handle
+        // direct-touch titlebar drags explicitly.
+        let pan = NSPanGestureRecognizer(target: self, action: #selector(handleDirectPan(_:)))
+        pan.allowedTouchTypes = [.direct]
+        addGestureRecognizer(pan)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleDirectPan(_ recognizer: NSPanGestureRecognizer) {
+        guard let window else { return }
+        let cursor = window.convertPoint(toScreen: recognizer.location(in: nil))
+        switch recognizer.state {
+        case .began:
+            dragStart = (cursor, window.frame.origin)
+        case .changed:
+            guard let dragStart else { return }
+            window.setFrameOrigin(NSPoint(
+                x: dragStart.origin.x + cursor.x - dragStart.cursor.x,
+                y: dragStart.origin.y + cursor.y - dragStart.cursor.y
+            ))
+        case .ended, .cancelled, .failed:
+            dragStart = nil
+        default:
+            break
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         super.hitTest(point) == nil ? nil : self
     }
@@ -953,6 +1212,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         window.isOpaque = true
         window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
+        #if compiler(>=6.4)
+        if #available(macOS 27.3, *) {
+            window.disablesDirectTouchSystemGestures = true
+        }
+        #endif
         window.minSize = NSSize(width: 240, height: (appTitle == nil ? 420 : 200) + MirrorWindowLayout.chromeVerticalHeight)
         window.center()
 
@@ -1300,6 +1564,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             canvasView.onTouchFrame = { [weak newSession] action, points in
                 newSession?.sendTouchFrame(action: action, points: points)
             }
+            canvasView.onDirectTouch = { [weak newSession] phase, hostId, x, y in
+                newSession?.sendDirectTouch(phase: phase, hostId: hostId, x: x, y: y)
+            }
+            canvasView.onReconcileDirectTouches = { [weak newSession] liveIds in
+                newSession?.reconcileDirectTouches(liveHostIds: liveIds)
+            }
             canvasView.onMouse = { [weak newSession] action, x, y, delta in
                 newSession?.sendMouse(action: action, x: x, y: y, scrollDelta: delta)
             }
@@ -1346,6 +1616,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         canvasView.cancelPointerInput()
         canvasView.onTouch = nil
         canvasView.onTouchFrame = nil
+        canvasView.onDirectTouch = nil
+        canvasView.onReconcileDirectTouches = nil
         canvasView.onMouse = nil
         canvasView.onCommand = nil
         canvasView.onKey = nil

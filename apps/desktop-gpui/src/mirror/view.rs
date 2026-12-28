@@ -394,6 +394,14 @@ pub struct MirrorView {
     last_overlay_rect: Rc<Cell<Option<OverlayRect>>>,
     /// Last overlay visibility passed to `ShowWindow`, avoiding per-frame churn.
     last_overlay_visible: Rc<Cell<Option<(isize, bool)>>>,
+    /// Shared geometry read by the Windows `WM_POINTER*` direct-touch subclass.
+    touch_geom: Arc<Mutex<super::touch::MirrorTouchGeometry>>,
+    /// Mirror HWND on which the direct-touch subclass was installed.
+    touch_hook_hwnd: Rc<Cell<isize>>,
+    /// True while one or more direct touchscreen contacts are active on the video.
+    touch_active: Arc<std::sync::atomic::AtomicBool>,
+    /// Last direct touch lift `(time, logical_x, logical_y)` to suppress duplicate clicks.
+    touch_last_up: Arc<Mutex<Option<(Instant, f32, f32)>>>,
 }
 
 impl Focusable for MirrorView {
@@ -524,6 +532,10 @@ impl MirrorView {
             overlay_clip: Rc::default(),
             last_overlay_rect: Rc::new(Cell::new(None)),
             last_overlay_visible: Rc::new(Cell::new(None)),
+            touch_geom: Arc::default(),
+            touch_hook_hwnd: Rc::new(Cell::new(0)),
+            touch_active: Arc::default(),
+            touch_last_up: Arc::default(),
         }
     }
 
@@ -2182,6 +2194,10 @@ impl Render for MirrorView {
         let link = self.link.clone();
         let last_overlay_rect = Rc::clone(&self.last_overlay_rect);
         let last_overlay_visible = Rc::clone(&self.last_overlay_visible);
+        let touch_geom = Arc::clone(&self.touch_geom);
+        let touch_hook_hwnd = Rc::clone(&self.touch_hook_hwnd);
+        let touch_active = Arc::clone(&self.touch_active);
+        let touch_last_up = Arc::clone(&self.touch_last_up);
         let is_app_window = self.config.is_app_window;
         let prev_size = fitted_for.get();
         let resize_flag = Rc::new(Cell::new(false));
@@ -2200,8 +2216,18 @@ impl Render for MirrorView {
                 clear_card.set(None);
                 let view_w = f32::from(bounds.size.width);
                 let view_h = f32::from(bounds.size.height);
-                fit_cell.set(fit_rect(view_w, view_h, video.width, video.height));
+                let fit = fit_rect(view_w, view_h, video.width, video.height);
+                fit_cell.set(fit);
                 canvas_cell.set(Some(bounds));
+                if let Ok(mut geom) = touch_geom.lock() {
+                    *geom = super::touch::MirrorTouchGeometry {
+                        origin_x: f32::from(bounds.origin.x),
+                        origin_y: f32::from(bounds.origin.y),
+                        fit,
+                        video_w: video.width,
+                        video_h: video.height,
+                    };
+                }
                 let logical_w = view_w.max(1.0) as u32;
                 let logical_h = view_h.max(1.0) as u32;
                 // Decode for the real device-pixel target, not logical DIPs.
@@ -2245,6 +2271,16 @@ impl Render for MirrorView {
                         })
                         .unwrap_or(0);
                     if owner != 0 {
+                        if touch_hook_hwnd.get() != owner {
+                            touch_hook_hwnd.set(owner);
+                            super::touch::install_mirror_touch(
+                                owner,
+                                Arc::clone(&touch_geom),
+                                link.clone(),
+                                Arc::clone(&touch_active),
+                                Arc::clone(&touch_last_up),
+                            );
+                        }
                         let hwnd = if overlay_hwnd == 0 {
                             match super::overlay::create_overlay_window(owner) {
                                 Some(hwnd) => {
@@ -2546,6 +2582,18 @@ impl Render for MirrorView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.touch_active.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let last_up = this.touch_last_up.lock().ok().and_then(|g| *g);
+                    if super::touch::is_duplicate_post_touch_click(
+                        last_up,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        Instant::now(),
+                    ) {
+                        return;
+                    }
                     if !window.is_window_active() {
                         window.activate_window();
                     }
@@ -2554,6 +2602,14 @@ impl Render for MirrorView {
                     this.cancel_trackpad_pinch();
                     this.cancel_wheel_release();
                     if let Some((x, y)) = this.phone_point(event.position) {
+                        if this.pressed {
+                            this.send(MirrorInputCommand::Mouse {
+                                action: MouseAction::LeftUp,
+                                x,
+                                y,
+                                scroll_delta: 0,
+                            });
+                        }
                         this.pressed = true;
                         this.send(MirrorInputCommand::Mouse {
                             action: MouseAction::LeftDown,
@@ -2573,6 +2629,9 @@ impl Render for MirrorView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _window, _cx| {
+                    if this.touch_active.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if this.pressed {
                         this.pressed = false;
                         if let Some((x, y)) = this.phone_point(event.position) {
@@ -2588,6 +2647,9 @@ impl Render for MirrorView {
             )
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, _window, _cx| {
+                    if this.touch_active.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if this.pressed
                         && let Some((x, y)) = this.phone_point(event.position)
                     {
@@ -2602,6 +2664,9 @@ impl Render for MirrorView {
             )
             .on_scroll(
                 cx.listener(|this, event: &gpui::ScrollEvent, _window, _cx| {
+                    if this.touch_active.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let Some((x, y)) = this.phone_point(event.position) else {
                         return;
                     };
@@ -2642,6 +2707,9 @@ impl Render for MirrorView {
                 }),
             )
             .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, _cx| {
+                if this.touch_active.load(Ordering::Relaxed) {
+                    return;
+                }
                 this.handle_trackpad_pinch(event);
             }))
             .on_drag_move(cx.listener(

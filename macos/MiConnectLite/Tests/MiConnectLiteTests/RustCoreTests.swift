@@ -1117,3 +1117,17 @@ func macOSNotificationsTabOrderAndRustCoreNotificationCenterBridgeWork() throws 
     #expect(resolved.history.items.first?.approval == .accepted)
     #expect(resolved.history.items.first?.action == .openTab(tab: "share"))
 }
+
+@MainActor
+@Test
+func mirrorDirectTouchRecognizerConfiguresDirectInputNonExclusively() {
+    let recognizer = MirrorDirectTouchGestureRecognizer(target: nil, action: nil)
+    #expect(recognizer.allowedTouchTypes == [.direct])
+    #expect(recognizer.delaysPrimaryMouseButtonEvents)
+    #expect(recognizer.delaysMagnificationEvents)
+    #expect(recognizer.delaysRotationEvents)
+    #expect(recognizer.canPrevent(NSMagnificationGestureRecognizer()))
+    #expect(!recognizer.canBePrevented(by: NSRotationGestureRecognizer()))
+    #expect(!recognizer.hasActiveTouches)
+    #expect(recognizer.location(in: nil) == .zero)
+}

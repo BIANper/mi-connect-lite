@@ -221,6 +221,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSIsTouchNative</key>
+    <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>MiConnectLite 需要本地网络权限以通过 mDNS 发现同一局域网内的小米手机并传输文件与剪贴板。</string>
     <key>NSBluetoothAlwaysUsageDescription</key>

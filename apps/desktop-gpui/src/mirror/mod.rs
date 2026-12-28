@@ -8,6 +8,7 @@ pub(crate) mod diag;
 pub mod launch_prompt;
 pub(crate) mod overlay;
 pub mod picker;
+pub(crate) mod touch;
 pub mod view;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};

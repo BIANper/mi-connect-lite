@@ -168,13 +168,14 @@ public struct TrustKeyStore: Sendable {
 
         let context = LAContext()
         context.touchIDAuthenticationAllowableReuseDuration = 3
+        let policy: LAPolicy = .deviceOwnerAuthentication
         var evalErr: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalErr) else {
-            return .failure(.biometryUnavailable(evalErr?.localizedDescription ?? "Touch ID unavailable"))
+        guard context.canEvaluatePolicy(policy, error: &evalErr) else {
+            return .failure(.biometryUnavailable(evalErr?.localizedDescription ?? "Device authentication unavailable"))
         }
 
         let authenticated: Result<Void, TrustAuthFailure> = await withCheckedContinuation { continuation in
-            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { ok, err in
+            context.evaluatePolicy(policy, localizedReason: reason) { ok, err in
                 if ok {
                     continuation.resume(returning: .success(()))
                 } else if let laErr = err as? LAError,
@@ -182,7 +183,7 @@ public struct TrustKeyStore: Sendable {
                 {
                     continuation.resume(returning: .failure(.cancelled))
                 } else {
-                    continuation.resume(returning: .failure(.signingFailed(err?.localizedDescription ?? "Touch ID failed")))
+                    continuation.resume(returning: .failure(.signingFailed(err?.localizedDescription ?? "Authentication failed")))
                 }
             }
         }

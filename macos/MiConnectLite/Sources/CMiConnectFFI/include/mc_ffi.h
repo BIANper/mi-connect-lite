@@ -359,6 +359,23 @@ int32_t mc_mirror_send_touch_frame(
     McMirrorHandle *handle, uint32_t action, const McMirrorTouchPoint *points, size_t count);
 
 /**
+ * Tracks and sends a direct multi-touch contact event via the shared Rust
+ * `TouchTracker` state machine.
+ * `phase`: 0=down, 1=move, 2=up, 3=cancel_all.
+ * Returns 0 on success (including no-op updates) or -1 if invalid or disconnected.
+ */
+int32_t mc_mirror_touch_event(
+    McMirrorHandle *handle, int32_t phase, uint64_t host_id, int32_t x, int32_t y);
+
+/**
+ * Lifts every tracked direct touch contact absent from `live_host_ids`.
+ * Passing `count == 0` lifts all stale contacts.
+ * Returns 0 on success or -1 if invalid or disconnected.
+ */
+int32_t mc_mirror_touch_reconcile(
+    McMirrorHandle *handle, const uint64_t *live_host_ids, size_t count);
+
+/**
  * Sends a navigation command (`command_type`: 0=Home, 1=Back, 2=Menu).
  * Returns 0 on success or -1 on invalid handle/command.
  */

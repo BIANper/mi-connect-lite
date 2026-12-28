@@ -114,11 +114,29 @@ final class MirrorTrackpadContacts {
     deinit {
         for device in devices {
             unregister(device, Self.receiveFrame)
-            _ = stopDevice(device)
         }
-        withExtendedLifetime(deviceList) {
-            Self.samples.withLock { $0.removeAll() }
+        let deviceBits = devices.map { UInt(bitPattern: $0) }
+        let stopBits = unsafeBitCast(stopDevice, to: UInt.self)
+        let listBits = UInt(bitPattern: Unmanaged.passRetained(deviceList).toOpaque())
+        let fwBits = UInt(bitPattern: framework)
+        Self.samples.withLock { $0.removeAll() }
+        // Delay MTDeviceStop briefly after unregistering so MultitouchSupport's
+        // internal threads finish draining callbacks before teardown.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            if let stopPtr = UnsafeRawPointer(bitPattern: stopBits) {
+                let stop = unsafeBitCast(stopPtr, to: Stop.self)
+                for bits in deviceBits {
+                    if let ptr = OpaquePointer(bitPattern: bits) {
+                        _ = stop(ptr)
+                    }
+                }
+            }
+            if let rawList = UnsafeMutableRawPointer(bitPattern: listBits) {
+                Unmanaged<CFArray>.fromOpaque(rawList).release()
+            }
+            if let fw = UnsafeMutableRawPointer(bitPattern: fwBits) {
+                dlclose(fw)
+            }
         }
-        dlclose(framework)
     }
 }

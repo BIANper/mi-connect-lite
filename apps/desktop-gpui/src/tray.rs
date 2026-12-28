@@ -260,6 +260,7 @@ pub fn bind_panel(window: &gpui::Window) {
         && let RawWindowHandle::Win32(raw) = handle.as_raw()
     {
         let _ = PANEL_HWND.set(raw.hwnd.get());
+        crate::touch::install_panel_touch_scroll(raw.hwnd.get());
     }
 }
 

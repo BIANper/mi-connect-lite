@@ -54,6 +54,7 @@ pub struct McServiceHandle {
 /// Opaque handle owning a native `PhoneMirror` (秒享桌面) worker session.
 pub struct McMirrorHandle {
     controller: MirrorController,
+    touch_tracker: Mutex<mc_mirror::input::TouchTracker>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2840,7 +2841,10 @@ mod capi {
                 if !out_error_json.is_null() {
                     unsafe { *out_error_json = std::ptr::null_mut() };
                 }
-                Box::into_raw(Box::new(McMirrorHandle { controller }))
+                Box::into_raw(Box::new(McMirrorHandle {
+                    controller,
+                    touch_tracker: std::sync::Mutex::new(mc_mirror::input::TouchTracker::new()),
+                }))
             }
             Err(err) => {
                 if !out_error_json.is_null() {
@@ -2944,6 +2948,93 @@ mod capi {
         } else {
             -1
         }
+    }
+
+    /// Tracks and sends a direct multi-touch contact event through the shared
+    /// Rust [`mc_mirror::input::TouchTracker`] state machine.
+    ///
+    /// `phase`: `0 = down`, `1 = move`, `2 = up`, `3 = cancel_all`.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_touch_event(
+        handle: *mut McMirrorHandle,
+        phase: i32,
+        host_id: u64,
+        x: i32,
+        y: i32,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let frame = {
+            let Ok(mut tracker) = handle.touch_tracker.lock() else {
+                return -1;
+            };
+            match phase {
+                0 => tracker.pointer_down(host_id, x, y),
+                1 => tracker.pointer_move(host_id, x, y),
+                2 => tracker.pointer_up(host_id, Some(x), Some(y)),
+                3 => tracker.cancel_all(),
+                _ => return -1,
+            }
+        };
+        let Some(frame) = frame else {
+            return 0;
+        };
+        if handle
+            .controller
+            .send_input(MirrorInputCommand::TouchFrame(frame))
+        {
+            0
+        } else {
+            -1
+        }
+    }
+
+    /// Lifts every tracked direct touch contact absent from `live_host_ids`.
+    ///
+    /// Passing `count == 0` (with null or non-null `live_host_ids`) lifts all
+    /// stale contacts.
+    ///
+    /// # Safety
+    /// `handle` must be null or a live pointer returned by [`mc_mirror_start`].
+    /// When `count > 0`, `live_host_ids` must point to `count` readable `uint64_t` values.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn mc_mirror_touch_reconcile(
+        handle: *mut McMirrorHandle,
+        live_host_ids: *const u64,
+        count: usize,
+    ) -> i32 {
+        // SAFETY: caller passes a valid live handle or NULL.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let live: &[u64] = if count == 0 {
+            &[]
+        } else if live_host_ids.is_null() {
+            return -1;
+        } else {
+            // SAFETY: caller guarantees `count` readable elements when non-null.
+            unsafe { std::slice::from_raw_parts(live_host_ids, count) }
+        };
+        let frames = {
+            let Ok(mut tracker) = handle.touch_tracker.lock() else {
+                return -1;
+            };
+            tracker.reconcile(live)
+        };
+        for frame in frames {
+            if !handle
+                .controller
+                .send_input(MirrorInputCommand::TouchFrame(frame))
+            {
+                return -1;
+            }
+        }
+        0
     }
 
     /// Sends a navigation button command (`0=Home`, `1=Back`, `2=Menu`).
@@ -3703,6 +3794,14 @@ mod tests {
         );
         assert_eq!(
             unsafe { mc_mirror_send_touch(std::ptr::null_mut(), 0, 10, 20) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_touch_event(std::ptr::null_mut(), 0, 1, 10, 20) },
+            -1
+        );
+        assert_eq!(
+            unsafe { mc_mirror_touch_reconcile(std::ptr::null_mut(), std::ptr::null(), 0) },
             -1
         );
         assert_eq!(

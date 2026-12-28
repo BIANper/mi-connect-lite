@@ -23,6 +23,7 @@ final class MirrorDockSwipeTap {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var navigation: MirrorCapturedNavigation?
+    private var captureStartedAt: TimeInterval = 0
     private var contacts: MirrorTrackpadContacts?
 
     init(
@@ -107,6 +108,7 @@ final class MirrorDockSwipeTap {
     private func finishCapture() {
         guard navigation != nil else { return }
         navigation = nil
+        captureStartedAt = 0
         endCapture()
     }
 
@@ -116,11 +118,18 @@ final class MirrorDockSwipeTap {
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             return false
         }
+        if navigation != nil,
+           !NSApp.isActive || ProcessInfo.processInfo.systemUptime - captureStartedAt > 1.5
+        {
+            // Never suppress companion digitizer events indefinitely if the end phase was dropped.
+            finishCapture()
+        }
         if isCompanion { return navigation != nil }
         switch phase {
         case 1:
             finishCapture()
             guard beginCapture(contacts?.fingerCount) else { return false }
+            captureStartedAt = ProcessInfo.processInfo.systemUptime
             navigation = MirrorCapturedNavigation()
         case 2, 4:
             guard navigation != nil else { return false }

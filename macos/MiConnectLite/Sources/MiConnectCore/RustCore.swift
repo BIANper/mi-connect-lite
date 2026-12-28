@@ -1974,6 +1974,24 @@ public final class ManagedMirrorSession: @unchecked Sendable {
         }
     }
 
+    public func sendDirectTouch(phase: Int32, hostId: UInt64, x: Int32, y: Int32) {
+        withHandle(default: ()) { ptr in
+            _ = mc_mirror_touch_event(ptr, phase, hostId, x, y)
+        }
+    }
+
+    public func reconcileDirectTouches(liveHostIds: [UInt64]) {
+        withHandle(default: ()) { ptr in
+            if liveHostIds.isEmpty {
+                _ = mc_mirror_touch_reconcile(ptr, nil, 0)
+            } else {
+                _ = liveHostIds.withUnsafeBufferPointer {
+                    mc_mirror_touch_reconcile(ptr, $0.baseAddress, $0.count)
+                }
+            }
+        }
+    }
+
     public func resizeApplication(width: UInt32, height: UInt32, density: UInt32 = 0) {
         withHandle(default: ()) { ptr in
             _ = mc_mirror_resize_window_with_density(ptr, width, height, density)
