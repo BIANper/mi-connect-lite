@@ -464,6 +464,7 @@ pub fn run_wfd_client_with_refresh(
     let mut last_stats_log = Instant::now();
     let mut nacks_sent = 0_u64;
     let mut idrs_sent = 0_u64;
+    let mut tcp_media_packets = 0_u64;
 
     let started = Instant::now();
     let mut tmp = vec![0_u8; 64 * 1024];
@@ -501,12 +502,20 @@ pub fn run_wfd_client_with_refresh(
                 }
                 last_idr_request = Some(now);
                 idrs_sent += 1;
-                let _ =
-                    send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess);
+                if let Err(err) =
+                    send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess)
+                    && !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                {
+                    return Err(err.into());
+                }
             }
             if now.saturating_duration_since(last_m16_sent) >= M16_KEEPALIVE_INTERVAL {
                 last_m16_sent = now;
-                let _ = send_m16_keepalive(&mut tcp, take_cseq(&mut next_cseq), sess);
+                if let Err(err) = send_m16_keepalive(&mut tcp, take_cseq(&mut next_cseq), sess)
+                    && !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                {
+                    return Err(err.into());
+                }
             }
             if matches!(active_transport, RtpTransport::UdpUnicast { .. })
                 && let (Some(rtcp), Some(rtcp_dst_port)) = (&rtcp_sock, server_control_port)
@@ -536,6 +545,7 @@ pub fn run_wfd_client_with_refresh(
                 let ts_stats = demux.take_stats();
                 let nacks = std::mem::take(&mut nacks_sent);
                 let idrs = std::mem::take(&mut idrs_sent);
+                let tcp_pkts = std::mem::take(&mut tcp_media_packets);
                 if rtp_stats.reordered > 0
                     || rtp_stats.lost_packets > 0
                     || ts_stats.video_cc_gaps > 0
@@ -544,7 +554,7 @@ pub fn run_wfd_client_with_refresh(
                 {
                     eprintln!(
                         "<- WFD link stats (10s): pkts={} reordered={} nack={} lost={} max_jump={} cc_gap={} idr={}",
-                        rtp_stats.packets,
+                        rtp_stats.packets.saturating_add(tcp_pkts),
                         rtp_stats.reordered,
                         nacks,
                         rtp_stats.lost_packets,
@@ -600,7 +610,10 @@ pub fn run_wfd_client_with_refresh(
                     if let Some(tail) = demux.flush() {
                         on_event(WfdEvent::Video(tail));
                     }
-                    return Ok(());
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    return Err(WfdError::Closed);
                 }
                 Ok(n) => {
                     got_any_io = true;
@@ -637,6 +650,7 @@ pub fn run_wfd_client_with_refresh(
                         );
                     }
                     if channel == 0 {
+                        tcp_media_packets = tcp_media_packets.saturating_add(1);
                         if config.emit_raw_ts {
                             let ts = parse_rtp_packet(&payload)
                                 .map_or(payload.as_slice(), |rtp| rtp.payload);
@@ -1960,5 +1974,80 @@ mod tests {
         assert!(WfdError::Closed.is_recoverable());
         assert!(WfdError::Timeout.is_recoverable());
         assert!(!WfdError::Protocol("RTSP 403".to_owned()).is_recoverable());
+    }
+
+    #[test]
+    fn unexpected_tcp_eof_returns_recoverable_closed_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = RtspReader::new();
+            let mut buf = [0_u8; 4096];
+
+            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+                .unwrap();
+            let cseq = await_rtsp_cseq(&mut sock, &mut reader, "OPTIONS");
+            sock.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").as_bytes())
+                .unwrap();
+
+            sock.write_all(
+                b"GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: 39\r\n\r\nwfd_video_formats\r\nwfd_client_rtp_ports\r\n",
+            )
+            .unwrap();
+            let n = sock.read(&mut buf).unwrap();
+            reader.feed(&buf[..n]);
+            let _ = reader.next_item().unwrap();
+
+            let m5 = format!(
+                "wfd_presentation_URL: rtsp://127.0.0.1:{}/wfd1.0/streamid=0 none\r\nwfd_trigger_method: SETUP\r\n",
+                addr.port()
+            );
+            sock.write_all(
+                format!(
+                    "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{m5}",
+                    m5.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+            let setup_cseq = await_rtsp_cseq(&mut sock, &mut reader, "SETUP");
+            sock.write_all(
+                format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {setup_cseq}\r\nSession: 7788;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+            let play_cseq = await_rtsp_cseq(&mut sock, &mut reader, "PLAY");
+            sock.write_all(
+                format!("RTSP/1.0 200 OK\r\nCSeq: {play_cseq}\r\nSession: 7788\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+            // Drop TCP cleanly (FIN) without TEARDOWN while client is still streaming.
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        });
+
+        let stop = AtomicBool::new(false);
+        let err = run_wfd_client(
+            &WfdConfig {
+                server: addr,
+                connect_timeout: Duration::from_secs(3),
+                prefer_tcp_interleaved: true,
+                auth_key: None,
+                preferred_video_size: None,
+                emit_raw_ts: false,
+            },
+            &stop,
+            |_| {},
+        )
+        .expect_err("abrupt peer FIN must return WfdError::Closed");
+        server_thread.join().expect("server thread");
+        assert!(matches!(err, WfdError::Closed));
+        assert!(err.is_recoverable());
     }
 }

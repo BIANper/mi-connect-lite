@@ -351,12 +351,18 @@ impl MirrorController {
                     on_audio,
                     move |st| state_cb(st),
                 ) {
-                    Ok(()) => on_state(MirrorStateEvent::Stopped {
-                        reason: "stopped".to_owned(),
-                    }),
-                    Err(err) => on_state(MirrorStateEvent::Stopped {
-                        reason: err.to_string(),
-                    }),
+                    Ok(()) => {
+                        eprintln!("<- mirror session stopped cleanly");
+                        on_state(MirrorStateEvent::Stopped {
+                            reason: "stopped".to_owned(),
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("<- mirror session error: {err}");
+                        on_state(MirrorStateEvent::Stopped {
+                            reason: err.to_string(),
+                        });
+                    }
                 }
             })
             .ok();
@@ -513,7 +519,8 @@ fn run_mirror_with_audio(
         identity_bundle: options.identity_bundle.clone(),
         tx: synergy_upload_tx,
     };
-    while !stop.load(Ordering::Relaxed)
+    let mut exit_error: Option<String> = None;
+    'mirror_loop: while !stop.load(Ordering::Relaxed)
         && options
             .duration
             .is_none_or(|limit| started.elapsed() < limit)
@@ -627,6 +634,9 @@ fn run_mirror_with_audio(
                 }
                 Err(err) => {
                     eprintln!("<- mirror WFD RTSP error: {err}");
+                    drop(rtsp.take());
+                    exit_error = Some(format!("视频流中断: {err}"));
+                    break 'mirror_loop;
                 }
             }
         }
@@ -707,6 +717,17 @@ fn run_mirror_with_audio(
                             };
                             send_control(&mut channel, MSG_SCREEN_CONFIG_CHANGED, &ack.encode())?;
                         }
+                        if cfg.configuration == ScreenConfiguration::OnHide as u32 {
+                            if active_mirror_port != 0 {
+                                eprintln!(
+                                    "<- mirror main screen hidden by phone (OnHide); ending session"
+                                );
+                                drop(rtsp.take());
+                                exit_error = Some("手机已停止投屏".to_owned());
+                                break 'mirror_loop;
+                            }
+                            continue;
+                        }
                         if let Some(codec) = active_codec.filter(|_| cfg.port == 0) {
                             on_state(MirrorStateEvent::Streaming {
                                 width: active_width,
@@ -748,20 +769,21 @@ fn run_mirror_with_audio(
                             let handle = std::thread::Builder::new()
                                 .name("mcl-wfd-rtsp".to_owned())
                                 .spawn(move || {
-                                    let cfg = WfdConfig {
-                                        server,
-                                        connect_timeout: Duration::from_secs(5),
-                                        prefer_tcp_interleaved: true,
-                                        auth_key: None,
-                                        preferred_video_size: None,
-                                        emit_raw_ts: false,
-                                    };
+                                    let mut prefer_tcp_interleaved = true;
                                     let mut last_codec = None;
                                     let mut measured_since = Instant::now();
                                     let mut video_bytes = 0_u64;
                                     let mut video_frames = 0_u64;
                                     let mut reconnect_attempt = 0_usize;
                                     loop {
+                                        let cfg = WfdConfig {
+                                            server,
+                                            connect_timeout: Duration::from_secs(5),
+                                            prefer_tcp_interleaved,
+                                            auth_key: None,
+                                            preferred_video_size: None,
+                                            emit_raw_ts: false,
+                                        };
                                         let res = run_wfd_client_with_refresh(
                                             &cfg,
                                             &child_stop_bg,
@@ -825,7 +847,16 @@ fn run_mirror_with_audio(
                                         );
                                         match res {
                                             Ok(()) => {
-                                                eprintln!("<- mirror WFD RTSP exited cleanly");
+                                                if child_stop_bg.load(Ordering::Relaxed) {
+                                                    eprintln!("<- mirror WFD RTSP stopped locally");
+                                                } else {
+                                                    eprintln!(
+                                                        "<- mirror WFD RTSP ended by server TEARDOWN"
+                                                    );
+                                                    let _ = ev_tx.send(Err(
+                                                        "手机端结束了视频流 (TEARDOWN)".to_owned(),
+                                                    ));
+                                                }
                                                 break;
                                             }
                                             Err(err)
@@ -836,9 +867,18 @@ fn run_mirror_with_audio(
                                                 let delay =
                                                     wfd_reconnect_delay(reconnect_attempt);
                                                 reconnect_attempt += 1;
-                                                eprintln!(
-                                                    "<- mirror WFD RTSP reset ({err}); reconnecting ({reconnect_attempt}/{WFD_RECONNECT_ATTEMPTS}) after {delay:?}"
-                                                );
+                                                if prefer_tcp_interleaved
+                                                    && should_fallback_to_udp(reconnect_attempt)
+                                                {
+                                                    prefer_tcp_interleaved = false;
+                                                    eprintln!(
+                                                        "<- mirror WFD RTSP reset ({err}); reconnecting ({reconnect_attempt}/{WFD_RECONNECT_ATTEMPTS}) via UDP after {delay:?}"
+                                                    );
+                                                } else {
+                                                    eprintln!(
+                                                        "<- mirror WFD RTSP reset ({err}); reconnecting ({reconnect_attempt}/{WFD_RECONNECT_ATTEMPTS}) after {delay:?}"
+                                                    );
+                                                }
                                                 if !wait_for_wfd_retry(&child_stop_bg, delay) {
                                                     break;
                                                 }
@@ -1107,6 +1147,9 @@ fn run_mirror_with_audio(
         std::thread::sleep(Duration::from_millis(15));
     }
     drop(rtsp);
+    if let Some(err) = exit_error {
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1122,6 +1165,10 @@ fn wfd_reconnect_delay(attempt: usize) -> Duration {
         1 => Duration::from_millis(750),
         _ => Duration::from_millis(1_500),
     }
+}
+
+fn should_fallback_to_udp(next_attempt: usize) -> bool {
+    next_attempt >= 2
 }
 
 fn wait_for_wfd_retry(stop: &AtomicBool, delay: Duration) -> bool {
@@ -2066,6 +2113,9 @@ mod tests {
         assert_eq!(wfd_reconnect_delay(1), Duration::from_millis(750));
         assert_eq!(wfd_reconnect_delay(2), Duration::from_millis(1_500));
         assert_eq!(wfd_reconnect_delay(99), Duration::from_millis(1_500));
+        assert!(!super::should_fallback_to_udp(1));
+        assert!(super::should_fallback_to_udp(2));
+        assert!(super::should_fallback_to_udp(3));
 
         let stop = AtomicBool::new(true);
         assert!(!wait_for_wfd_retry(&stop, Duration::from_millis(10)));
