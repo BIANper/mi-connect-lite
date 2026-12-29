@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod clipboard;
+pub mod drag_source;
 pub mod file_notification;
 pub mod mirror;
 pub mod notification;

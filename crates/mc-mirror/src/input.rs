@@ -713,32 +713,43 @@ impl TouchTracker {
     }
 }
 
-/// Outcome of a vertical touch-drag update for scrollable desktop panels.
+/// Outcome of a touch-drag update for scrollable desktop panels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TouchScrollUpdate {
     /// Contact is not being tracked as a scroll candidate.
     Ignored,
     /// Below the drag threshold; keep waiting to distinguish tap from scroll.
     Pending,
-    /// Horizontal movement dominated the gesture; let the host ignore scroll.
-    Horizontal,
-    /// Active vertical scroll delta in scroll lines (positive scrolls up).
-    ScrollLines(f32),
+    /// Active scroll delta in scroll lines (positive `dy` scrolls up, positive
+    /// `dx` scrolls right).
+    Scroll {
+        /// Horizontal scroll delta in lines.
+        dx_lines: f32,
+        /// Vertical scroll delta in lines.
+        dy_lines: f32,
+    },
 }
 
 /// Outcome when a touch-scroll candidate lifts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TouchScrollEnd {
     /// Contact was not tracked.
     Ignored,
     /// Movement stayed under the drag threshold; replay as a tap click.
     Tap,
-    /// Contact scrolled the viewport; suppress click synthesis.
-    Scrolled,
+    /// Contact scrolled the viewport; suppress click synthesis and optionally
+    /// continue with post-release fling velocity in scroll lines per second.
+    Scrolled {
+        /// Horizontal lift velocity in scroll lines per second.
+        vx_lines_per_sec: f32,
+        /// Vertical lift velocity in scroll lines per second.
+        vy_lines_per_sec: f32,
+    },
 }
 
-/// Converts a single-finger vertical touchscreen drag into scroll lines for
-/// desktop panels whose UI toolkit lacks native touch-drag scrolling.
+/// Converts a single-finger touchscreen drag into scroll lines (and lift
+/// velocity for inertia) for desktop panels whose UI toolkit lacks native
+/// touch-drag scrolling.
 #[derive(Debug, Clone)]
 pub struct TouchScrollTracker {
     threshold_px: f32,
@@ -746,13 +757,29 @@ pub struct TouchScrollTracker {
     active: Option<TouchScrollContact>,
 }
 
+const VELOCITY_WINDOW_MS: u64 = 90;
+const VELOCITY_MAX_SAMPLES: usize = 8;
+const FLING_MIN_START_LINES_PER_SEC: f32 = 1.5;
+const FLING_STOP_LINES_PER_SEC: f32 = 0.35;
+const FLING_MAX_LINES_PER_SEC: f32 = 80.0;
+const FLING_DECAY_PER_SEC: f32 = 4.6;
+
 #[derive(Debug, Clone, Copy)]
+struct VelocitySample {
+    time_ms: u64,
+    dx_lines: f32,
+    dy_lines: f32,
+}
+
+#[derive(Debug, Clone)]
 struct TouchScrollContact {
     pointer_id: u32,
     start_x: f32,
     start_y: f32,
+    last_x: f32,
     last_y: f32,
     mode: TouchScrollMode,
+    samples: Vec<VelocitySample>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -784,66 +811,189 @@ impl TouchScrollTracker {
             pointer_id,
             start_x: x,
             start_y: y,
+            last_x: x,
             last_y: y,
             mode: TouchScrollMode::Pending,
+            samples: Vec::with_capacity(VELOCITY_MAX_SAMPLES),
         });
         true
     }
 
-    /// Feeds a contact movement update.
+    /// Feeds a contact movement update without timestamp (velocity defaults to 0).
     pub fn update(&mut self, pointer_id: u32, x: f32, y: f32) -> TouchScrollUpdate {
+        self.update_at(pointer_id, x, y, 0)
+    }
+
+    /// Feeds a contact movement update with monotonic millisecond timestamp so
+    /// [`Self::up_at`] can estimate post-release fling velocity.
+    pub fn update_at(&mut self, pointer_id: u32, x: f32, y: f32, now_ms: u64) -> TouchScrollUpdate {
         let Some(contact) = self.active.as_mut().filter(|c| c.pointer_id == pointer_id) else {
             return TouchScrollUpdate::Ignored;
         };
-        match contact.mode {
-            TouchScrollMode::Horizontal => TouchScrollUpdate::Horizontal,
+        let (horiz_lines, vert_lines) = match contact.mode {
             TouchScrollMode::Pending => {
-                let dx = (x - contact.start_x).abs();
-                let dy = (y - contact.start_y).abs();
-                if dx.max(dy) < self.threshold_px {
+                let travel_x = (x - contact.start_x).abs();
+                let travel_y = (y - contact.start_y).abs();
+                if travel_x.max(travel_y) < self.threshold_px {
                     return TouchScrollUpdate::Pending;
                 }
-                if dy >= dx {
+                if travel_y >= travel_x {
                     contact.mode = TouchScrollMode::Vertical;
-                    let delta = (y - contact.last_y) / self.px_per_line;
+                    let vert = (y - contact.last_y) / self.px_per_line;
+                    contact.last_x = x;
                     contact.last_y = y;
-                    TouchScrollUpdate::ScrollLines(delta)
+                    (0.0, vert)
                 } else {
                     contact.mode = TouchScrollMode::Horizontal;
-                    TouchScrollUpdate::Horizontal
+                    let horiz = (x - contact.last_x) / self.px_per_line;
+                    contact.last_x = x;
+                    contact.last_y = y;
+                    (horiz, 0.0)
                 }
             }
             TouchScrollMode::Vertical => {
-                let delta = (y - contact.last_y) / self.px_per_line;
+                let vert = (y - contact.last_y) / self.px_per_line;
+                contact.last_x = x;
                 contact.last_y = y;
-                TouchScrollUpdate::ScrollLines(delta)
+                (0.0, vert)
             }
+            TouchScrollMode::Horizontal => {
+                let horiz = (x - contact.last_x) / self.px_per_line;
+                contact.last_x = x;
+                contact.last_y = y;
+                (horiz, 0.0)
+            }
+        };
+        if now_ms > 0 {
+            record_velocity_sample(&mut contact.samples, now_ms, horiz_lines, vert_lines);
+        }
+        TouchScrollUpdate::Scroll {
+            dx_lines: horiz_lines,
+            dy_lines: vert_lines,
         }
     }
 
-    /// Finishes tracking `pointer_id`.
+    /// Finishes tracking `pointer_id` without velocity estimation.
     pub fn up(&mut self, pointer_id: u32) -> TouchScrollEnd {
-        let Some(contact) = self.active else {
+        self.up_at(pointer_id, 0)
+    }
+
+    /// Finishes tracking `pointer_id` at monotonic timestamp `now_ms`,
+    /// returning lift velocity for fling inertia when the finger was still
+    /// moving.
+    pub fn up_at(&mut self, pointer_id: u32, now_ms: u64) -> TouchScrollEnd {
+        let Some(contact) = self.active.as_ref() else {
             return TouchScrollEnd::Ignored;
         };
         if contact.pointer_id != pointer_id {
             return TouchScrollEnd::Ignored;
         }
-        self.active = None;
+        let contact = self.active.take().expect("checked active");
         match contact.mode {
             TouchScrollMode::Pending => TouchScrollEnd::Tap,
-            TouchScrollMode::Vertical | TouchScrollMode::Horizontal => TouchScrollEnd::Scrolled,
+            TouchScrollMode::Vertical | TouchScrollMode::Horizontal => {
+                let (vx, vy) = estimate_velocity(&contact.samples, now_ms);
+                TouchScrollEnd::Scrolled {
+                    vx_lines_per_sec: vx,
+                    vy_lines_per_sec: vy,
+                }
+            }
         }
     }
 
     /// Cancels the active contact if it matches `pointer_id` (or unconditionally
     /// when `None`).
     pub fn cancel(&mut self, pointer_id: Option<u32>) {
-        match (self.active, pointer_id) {
+        match (self.active.as_ref(), pointer_id) {
             (Some(c), Some(id)) if c.pointer_id == id => self.active = None,
             (_, None) => self.active = None,
             _ => {}
         }
+    }
+}
+
+fn record_velocity_sample(
+    samples: &mut Vec<VelocitySample>,
+    now_ms: u64,
+    horiz_lines: f32,
+    vert_lines: f32,
+) {
+    let cutoff = now_ms.saturating_sub(VELOCITY_WINDOW_MS);
+    samples.retain(|s| s.time_ms >= cutoff);
+    if samples.len() >= VELOCITY_MAX_SAMPLES {
+        samples.remove(0);
+    }
+    samples.push(VelocitySample {
+        time_ms: now_ms,
+        dx_lines: horiz_lines,
+        dy_lines: vert_lines,
+    });
+}
+
+fn estimate_velocity(samples: &[VelocitySample], now_ms: u64) -> (f32, f32) {
+    if now_ms == 0 || samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let cutoff = now_ms.saturating_sub(VELOCITY_WINDOW_MS);
+    let recent: Vec<&VelocitySample> = samples.iter().filter(|s| s.time_ms >= cutoff).collect();
+    let Some(first) = recent.first() else {
+        return (0.0, 0.0);
+    };
+    let span_ms = now_ms.saturating_sub(first.time_ms).max(16);
+    #[allow(clippy::cast_precision_loss)]
+    let span_secs = span_ms as f32 / 1000.0;
+    let sum_x: f32 = recent.iter().map(|s| s.dx_lines).sum();
+    let sum_y: f32 = recent.iter().map(|s| s.dy_lines).sum();
+    (
+        (sum_x / span_secs).clamp(-FLING_MAX_LINES_PER_SEC, FLING_MAX_LINES_PER_SEC),
+        (sum_y / span_secs).clamp(-FLING_MAX_LINES_PER_SEC, FLING_MAX_LINES_PER_SEC),
+    )
+}
+
+/// Exponential-friction post-release scroll inertia stepper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollFling {
+    vx_lines_per_sec: f32,
+    vy_lines_per_sec: f32,
+}
+
+impl ScrollFling {
+    /// Starts a fling animation if the release speed is fast enough to notice.
+    #[must_use]
+    pub fn start(horiz_vel: f32, vert_vel: f32) -> Option<Self> {
+        if !horiz_vel.is_finite() || !vert_vel.is_finite() {
+            return None;
+        }
+        let vx = horiz_vel.clamp(-FLING_MAX_LINES_PER_SEC, FLING_MAX_LINES_PER_SEC);
+        let vy = vert_vel.clamp(-FLING_MAX_LINES_PER_SEC, FLING_MAX_LINES_PER_SEC);
+        if vx.hypot(vy) < FLING_MIN_START_LINES_PER_SEC {
+            return None;
+        }
+        Some(Self {
+            vx_lines_per_sec: vx,
+            vy_lines_per_sec: vy,
+        })
+    }
+
+    /// Advances the fling by `dt_secs` and returns the `(dx_lines, dy_lines)`
+    /// scroll step, or `None` once friction has brought the motion to rest.
+    pub fn step(&mut self, dt_secs: f32) -> Option<(f32, f32)> {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return None;
+        }
+        let dt = dt_secs.min(0.1);
+        let speed = self.vx_lines_per_sec.hypot(self.vy_lines_per_sec);
+        if speed < FLING_STOP_LINES_PER_SEC {
+            return None;
+        }
+        let decay = (-FLING_DECAY_PER_SEC * dt).exp();
+        // Exact integral of v0 * exp(-k * t) over [0, dt].
+        let factor = (1.0 - decay) / FLING_DECAY_PER_SEC;
+        let dx = self.vx_lines_per_sec * factor;
+        let dy = self.vy_lines_per_sec * factor;
+        self.vx_lines_per_sec *= decay;
+        self.vy_lines_per_sec *= decay;
+        Some((dx, dy))
     }
 }
 
@@ -1167,29 +1317,78 @@ mod tests {
     }
 
     #[test]
-    fn touch_scroll_tracker_distinguishes_tap_and_vertical_drag() {
+    fn touch_scroll_tracker_distinguishes_tap_axes_and_fling_velocity() {
         let mut scroller = TouchScrollTracker::new(8.0, 48.0);
         assert!(scroller.down(7, 100.0, 200.0));
         assert!(!scroller.down(8, 120.0, 220.0));
-        assert_eq!(scroller.update(7, 102.0, 204.0), TouchScrollUpdate::Pending);
-        assert_eq!(scroller.up(7), TouchScrollEnd::Tap);
+        assert_eq!(
+            scroller.update_at(7, 102.0, 204.0, 1000),
+            TouchScrollUpdate::Pending
+        );
+        assert_eq!(scroller.up_at(7, 1020), TouchScrollEnd::Tap);
 
         assert!(scroller.down(9, 100.0, 200.0));
         assert_eq!(
-            scroller.update(9, 101.0, 152.0),
-            TouchScrollUpdate::ScrollLines(-1.0)
+            scroller.update_at(9, 101.0, 152.0, 2000),
+            TouchScrollUpdate::Scroll {
+                dx_lines: 0.0,
+                dy_lines: -1.0,
+            }
         );
         assert_eq!(
-            scroller.update(9, 101.0, 128.0),
-            TouchScrollUpdate::ScrollLines(-0.5)
+            scroller.update_at(9, 101.0, 128.0, 2025),
+            TouchScrollUpdate::Scroll {
+                dx_lines: 0.0,
+                dy_lines: -0.5,
+            }
         );
-        assert_eq!(scroller.up(9), TouchScrollEnd::Scrolled);
+        match scroller.up_at(9, 2040) {
+            TouchScrollEnd::Scrolled {
+                vx_lines_per_sec,
+                vy_lines_per_sec,
+            } => {
+                assert_eq!(vx_lines_per_sec, 0.0);
+                assert!(vy_lines_per_sec < -20.0, "got {vy_lines_per_sec}");
+                let mut fling = ScrollFling::start(vx_lines_per_sec, vy_lines_per_sec)
+                    .expect("fast swipe starts fling");
+                let mut steps = 0;
+                let mut total_y = 0.0;
+                while let Some((dx, dy)) = fling.step(0.016) {
+                    assert_eq!(dx, 0.0);
+                    assert!(dy < 0.0);
+                    total_y += dy;
+                    steps += 1;
+                    assert!(steps < 200, "fling must converge");
+                }
+                assert!(steps >= 10 && total_y < -2.0);
+            }
+            other => panic!("expected Scrolled, got {other:?}"),
+        }
         assert_eq!(scroller.up(9), TouchScrollEnd::Ignored);
 
+        // Pausing before lifting zeroes fling velocity so resting lifts do not drift.
+        assert!(scroller.down(11, 100.0, 200.0));
+        assert!(matches!(
+            scroller.update_at(11, 100.0, 140.0, 3000),
+            TouchScrollUpdate::Scroll { .. }
+        ));
+        assert_eq!(
+            scroller.up_at(11, 3200),
+            TouchScrollEnd::Scrolled {
+                vx_lines_per_sec: 0.0,
+                vy_lines_per_sec: 0.0,
+            }
+        );
+        assert!(ScrollFling::start(0.0, 0.0).is_none());
+
+        // Horizontal drag emits horizontal scroll lines.
         assert!(scroller.down(10, 100.0, 200.0));
         assert_eq!(
-            scroller.update(10, 120.0, 202.0),
-            TouchScrollUpdate::Horizontal
+            scroller.update_at(10, 148.0, 202.0, 4000),
+            TouchScrollUpdate::Scroll {
+                dx_lines: 1.0,
+                dy_lines: 0.0,
+            }
         );
         scroller.cancel(Some(10));
         assert_eq!(scroller.up(10), TouchScrollEnd::Ignored);
