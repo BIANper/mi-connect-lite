@@ -2207,9 +2207,18 @@ impl Render for MirrorView {
         let decoder_fit = Rc::clone(&self.decoder_fit);
         let painted = Rc::clone(&self.painted);
         let painted_seq = Rc::clone(&self.painted_seq);
+        // Initialize DirectComposition before building child elements so the
+        // transparent input layer, unlock card, and status overlay all land on
+        // `overlay_surface` (above the native video visual) from frame 1.
+        if !self.composition_attempted.get() {
+            self.composition_attempted.set(true);
+            if let Some(host) = super::overlay::MirrorCompositionHost::try_new(_window) {
+                self.link.video_surface.set_enabled(true);
+                *self.composition_host.borrow_mut() = Some(host);
+            }
+        }
         let link = self.link.clone();
         let composition_host = Rc::clone(&self.composition_host);
-        let composition_attempted = Rc::clone(&self.composition_attempted);
         let touch_geom = Arc::clone(&self.touch_geom);
         let touch_hook_hwnd = Rc::clone(&self.touch_hook_hwnd);
         let touch_active = Arc::clone(&self.touch_active);
@@ -2290,13 +2299,6 @@ impl Render for MirrorView {
                             Arc::clone(&touch_active),
                             Arc::clone(&touch_last_up),
                         );
-                    }
-                    if !composition_attempted.get() {
-                        composition_attempted.set(true);
-                        if let Some(host) = super::overlay::MirrorCompositionHost::try_new(window) {
-                            link.video_surface.set_enabled(true);
-                            *composition_host.borrow_mut() = Some(host);
-                        }
                     }
                     let x = (f32::from(bounds.origin.x + px(fit.x)) * scale).round() as i32;
                     let y = (f32::from(bounds.origin.y + px(fit.y)) * scale).round() as i32;
@@ -2545,6 +2547,176 @@ impl Render for MirrorView {
                 .into_any_element()
         });
 
+        // Place the transparent pointer/scroll/pinch/drop receiver on GPUI's
+        // `overlay_surface` (above the DirectComposition video visual, below
+        // `overlay` and `trust_bar`). `gpui-fast`'s `composition::hit_test`
+        // blocks pointer hitboxes behind a native surface, so keeping these
+        // listeners on `base_surface` would swallow mouse control over video.
+        let screen_input = super::overlay::on_overlay_surface(
+            overlay_surface,
+            div()
+                .id("mirror-screen-input")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        if this.touch_active.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let last_up = this.touch_last_up.lock().ok().and_then(|g| *g);
+                        if super::touch::is_duplicate_post_touch_click(
+                            last_up,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            Instant::now(),
+                        ) {
+                            return;
+                        }
+                        if !window.is_window_active() {
+                            window.activate_window();
+                        }
+                        window.focus(&this.focus_handle, cx);
+                        this.cancel_trackpad_scroll();
+                        this.cancel_trackpad_pinch();
+                        this.cancel_wheel_release();
+                        if let Some((x, y)) = this.phone_point(event.position) {
+                            if this.pressed {
+                                this.send(MirrorInputCommand::Mouse {
+                                    action: MouseAction::LeftUp,
+                                    x,
+                                    y,
+                                    scroll_delta: 0,
+                                });
+                            }
+                            this.pressed = true;
+                            this.send(MirrorInputCommand::Mouse {
+                                action: MouseAction::LeftDown,
+                                x,
+                                y,
+                                scroll_delta: 0,
+                            });
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _event: &gpui::MouseDownEvent, _window, _cx| {
+                        this.send_nav_button(CommandType::Back);
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseUpEvent, _window, _cx| {
+                        if this.touch_active.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if this.pressed {
+                            this.pressed = false;
+                            if let Some((x, y)) = this.phone_point(event.position) {
+                                this.send(MirrorInputCommand::Mouse {
+                                    action: MouseAction::LeftUp,
+                                    x,
+                                    y,
+                                    scroll_delta: 0,
+                                });
+                            }
+                        }
+                    }),
+                )
+                .on_mouse_move(
+                    cx.listener(|this, event: &gpui::MouseMoveEvent, _window, _cx| {
+                        if this.touch_active.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if this.pressed
+                            && let Some((x, y)) = this.phone_point(event.position)
+                        {
+                            this.send(MirrorInputCommand::Mouse {
+                                action: MouseAction::Move,
+                                x,
+                                y,
+                                scroll_delta: 0,
+                            });
+                        }
+                    }),
+                )
+                .on_scroll(
+                    cx.listener(|this, event: &gpui::ScrollEvent, _window, _cx| {
+                        if this.touch_active.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let Some((x, y)) = this.phone_point(event.position) else {
+                            return;
+                        };
+                        // Mouse wheel lines use the shared bounded swipe helper;
+                        // precision-touchpad pixels are a continuous native stream
+                        // and are forwarded immediately as live Move events, like
+                        // the macOS trackpad branch.
+                        match event.delta {
+                            ScrollDelta::Lines(delta) => {
+                                if event.modifiers.control && delta.y.abs() > 0.05 {
+                                    this.send_pinch_gesture(x, y, delta.y > 0.0);
+                                    return;
+                                }
+                                if !this.pressed {
+                                    this.queue_wheel_scroll(x, y, delta.x, delta.y);
+                                }
+                            }
+                            ScrollDelta::Pixels(delta) => {
+                                let dx = f32::from(delta.x);
+                                let dy = f32::from(delta.y);
+                                if event.modifiers.control && dy.abs() > 0.05 {
+                                    this.send_pinch_gesture(x, y, dy > 0.0);
+                                    return;
+                                }
+                                let Some(bounds) = this.canvas.get() else {
+                                    return;
+                                };
+                                this.handle_trackpad_scroll(
+                                    x,
+                                    y,
+                                    dx,
+                                    dy,
+                                    event.touch_phase,
+                                    f32::from(bounds.size.width),
+                                );
+                            }
+                            ScrollDelta::Pages(delta) => {
+                                let lines_x = delta.x * 6.0;
+                                let lines_y = delta.y * 6.0;
+                                if event.modifiers.control && lines_y.abs() > 0.05 {
+                                    this.send_pinch_gesture(x, y, lines_y > 0.0);
+                                    return;
+                                }
+                                if !this.pressed {
+                                    this.queue_wheel_scroll(x, y, lines_x, lines_y);
+                                }
+                            }
+                        }
+                    }),
+                )
+                .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, _cx| {
+                    if this.touch_active.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    this.handle_trackpad_pinch(event);
+                }))
+                .on_drag_move(cx.listener(
+                    |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
+                        this.handle_drag_move(event, cx);
+                    },
+                ))
+                .on_drop(
+                    cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+                        this.handle_drop(paths, cx);
+                    }),
+                )
+                .into_any_element(),
+        );
+
         let screen_area = div()
             .id("mirror-screen")
             .relative()
@@ -2556,162 +2728,8 @@ impl Render for MirrorView {
             .min_h(px(0.))
             .w_full()
             .bg(rgba(0x101010FF))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    if this.touch_active.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let last_up = this.touch_last_up.lock().ok().and_then(|g| *g);
-                    if super::touch::is_duplicate_post_touch_click(
-                        last_up,
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        Instant::now(),
-                    ) {
-                        return;
-                    }
-                    if !window.is_window_active() {
-                        window.activate_window();
-                    }
-                    window.focus(&this.focus_handle, cx);
-                    this.cancel_trackpad_scroll();
-                    this.cancel_trackpad_pinch();
-                    this.cancel_wheel_release();
-                    if let Some((x, y)) = this.phone_point(event.position) {
-                        if this.pressed {
-                            this.send(MirrorInputCommand::Mouse {
-                                action: MouseAction::LeftUp,
-                                x,
-                                y,
-                                scroll_delta: 0,
-                            });
-                        }
-                        this.pressed = true;
-                        this.send(MirrorInputCommand::Mouse {
-                            action: MouseAction::LeftDown,
-                            x,
-                            y,
-                            scroll_delta: 0,
-                        });
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _event: &gpui::MouseDownEvent, _window, _cx| {
-                    this.send_nav_button(CommandType::Back);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, _window, _cx| {
-                    if this.touch_active.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if this.pressed {
-                        this.pressed = false;
-                        if let Some((x, y)) = this.phone_point(event.position) {
-                            this.send(MirrorInputCommand::Mouse {
-                                action: MouseAction::LeftUp,
-                                x,
-                                y,
-                                scroll_delta: 0,
-                            });
-                        }
-                    }
-                }),
-            )
-            .on_mouse_move(
-                cx.listener(|this, event: &gpui::MouseMoveEvent, _window, _cx| {
-                    if this.touch_active.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if this.pressed
-                        && let Some((x, y)) = this.phone_point(event.position)
-                    {
-                        this.send(MirrorInputCommand::Mouse {
-                            action: MouseAction::Move,
-                            x,
-                            y,
-                            scroll_delta: 0,
-                        });
-                    }
-                }),
-            )
-            .on_scroll(
-                cx.listener(|this, event: &gpui::ScrollEvent, _window, _cx| {
-                    if this.touch_active.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let Some((x, y)) = this.phone_point(event.position) else {
-                        return;
-                    };
-                    // Mouse wheel lines use the shared bounded swipe helper;
-                    // precision-touchpad pixels are a continuous native stream
-                    // and are forwarded immediately as live Move events, like
-                    // the macOS trackpad branch.
-                    match event.delta {
-                        ScrollDelta::Lines(delta) => {
-                            if event.modifiers.control && delta.y.abs() > 0.05 {
-                                this.send_pinch_gesture(x, y, delta.y > 0.0);
-                                return;
-                            }
-                            if !this.pressed {
-                                this.queue_wheel_scroll(x, y, delta.x, delta.y);
-                            }
-                        }
-                        ScrollDelta::Pixels(delta) => {
-                            let dx = f32::from(delta.x);
-                            let dy = f32::from(delta.y);
-                            if event.modifiers.control && dy.abs() > 0.05 {
-                                this.send_pinch_gesture(x, y, dy > 0.0);
-                                return;
-                            }
-                            let Some(bounds) = this.canvas.get() else {
-                                return;
-                            };
-                            this.handle_trackpad_scroll(
-                                x,
-                                y,
-                                dx,
-                                dy,
-                                event.touch_phase,
-                                f32::from(bounds.size.width),
-                            );
-                        }
-                        ScrollDelta::Pages(delta) => {
-                            let lines_x = delta.x * 6.0;
-                            let lines_y = delta.y * 6.0;
-                            if event.modifiers.control && lines_y.abs() > 0.05 {
-                                this.send_pinch_gesture(x, y, lines_y > 0.0);
-                                return;
-                            }
-                            if !this.pressed {
-                                this.queue_wheel_scroll(x, y, lines_x, lines_y);
-                            }
-                        }
-                    }
-                }),
-            )
-            .on_pinch(cx.listener(|this, event: &gpui::PinchEvent, _window, _cx| {
-                if this.touch_active.load(Ordering::Relaxed) {
-                    return;
-                }
-                this.handle_trackpad_pinch(event);
-            }))
-            .on_drag_move(cx.listener(
-                |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
-                    this.handle_drag_move(event, cx);
-                },
-            ))
-            .on_drop(
-                cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
-                    this.handle_drop(paths, cx);
-                }),
-            )
             .child(picture.w_full().h_full())
+            .child(screen_input)
             .children(overlay);
 
         let ime_focus = self.focus_handle.clone();
