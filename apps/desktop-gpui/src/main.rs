@@ -185,8 +185,41 @@ fn disable_console_quick_edit() {
     }
 }
 
+/// Waits for a previous instance spawned prior to an in-app self-update to
+/// release its single-instance mutex and sockets before starting up.
+fn wait_for_previous_process_exit(args: impl IntoIterator<Item = String>) {
+    let mut iter = args.into_iter().skip(1);
+    let mut target_pid: Option<u32> = None;
+    while let Some(arg) = iter.next() {
+        if arg == "--wait-for-exit"
+            && let Some(raw_pid) = iter.next()
+            && let Ok(pid) = raw_pid.parse::<u32>()
+        {
+            target_pid = Some(pid);
+            break;
+        }
+    }
+    let Some(pid) = target_pid else {
+        return;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, 15_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 fn main() {
     disable_console_quick_edit();
+    wait_for_previous_process_exit(std::env::args());
     // Documentation screenshots: park the panel off-screen, stage it, capture,
     // quit. Skips the single-instance check (the resident instance may be
     // running), the tray and the receiver, and never activates the window.
@@ -197,15 +230,18 @@ fn main() {
         // Second instance: tell the resident one to open its panel and leave.
         tray::show_resident_panel();
         return;
-    } else if let Err(error) = mc_identity::storage::migrate_legacy_storage() {
-        // An old build stored credentials next to the executable (or another
-        // working directory) as `.config\mcl`. Move them under %APPDATA%
-        // before anything reads the account. Failure is non-fatal: the app can
-        // still sign in again, but keep a trace for diagnosis.
-        logger::write_line(
-            "WARN",
-            &format!("旧版账号凭据迁移失败：{error}；需要在登录页重新扫码登录"),
-        );
+    } else {
+        mc_core::update::cleanup_stale_updates(env!("CARGO_PKG_VERSION"));
+        if let Err(error) = mc_identity::storage::migrate_legacy_storage() {
+            // An old build stored credentials next to the executable (or another
+            // working directory) as `.config\mcl`. Move them under %APPDATA%
+            // before anything reads the account. Failure is non-fatal: the app can
+            // still sign in again, but keep a trace for diagnosis.
+            logger::write_line(
+                "WARN",
+                &format!("旧版账号凭据迁移失败：{error}；需要在登录页重新扫码登录"),
+            );
+        }
     }
 
     // Windows 11 requires an explicit AUMID before any toast can be shown.

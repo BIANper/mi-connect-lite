@@ -394,8 +394,8 @@ struct NotificationPost<'a> {
     toast_group: Option<&'a str>,
 }
 
-/// Interval between automatic GitHub release checks (7 days, matching macOS).
-const AUTO_UPDATE_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Interval between automatic GitHub release checks (24 hours, matching macOS).
+const AUTO_UPDATE_INTERVAL_SECS: u64 = crate::update::DEFAULT_AUTO_CHECK_INTERVAL_SECS;
 
 /// Result of the background folder picker, consumed by the poll loop.
 static PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
@@ -409,25 +409,6 @@ static FILES_DONE: AtomicBool = AtomicBool::new(false);
 static SOUND_PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
 /// Whether a fresh sound-picker result is waiting for the main loop.
 static SOUND_PICK_DONE: AtomicBool = AtomicBool::new(false);
-/// Result of the background update check, consumed by the poll loop.
-static UPDATE_RESULT: Mutex<Option<Result<crate::update::ReleaseInfo, String>>> = Mutex::new(None);
-/// Whether a fresh update-check result is waiting for the main loop.
-static UPDATE_DONE: AtomicBool = AtomicBool::new(false);
-
-/// State of the GitHub release update check shown in the About card.
-#[derive(Debug, Clone)]
-enum UpdateState {
-    /// No check has been requested in this session.
-    Idle,
-    /// A background HTTP request is in flight.
-    Checking,
-    /// The latest release is not newer than this build.
-    UpToDate(String),
-    /// A newer release tag and its release page are available.
-    Available { version: String, url: String },
-    /// The check failed (network, HTTP or malformed response).
-    Failed(String),
-}
 
 /// Whether the view may really start the receiver. Headless layout tests
 /// clear it so that exercising the start/stop button never binds a socket.
@@ -646,8 +627,12 @@ pub struct RootView {
     shelf_visible: bool,
     /// When to auto-hide the shelf (after drag release or a started send).
     shelf_hide_at: Option<Instant>,
-    /// Update-check result shown in Settings → About.
-    update_state: UpdateState,
+    /// Update-check & self-updater state shown in Settings → About.
+    update_state: crate::update::UpdateTaskSnapshot,
+    /// Last version announced in the log/banner to avoid duplicate alerts.
+    last_announced_update: Option<String>,
+    /// Guards against invoking `apply_staged_update` more than once per restart.
+    update_applying: bool,
 }
 
 impl RootView {
@@ -678,17 +663,19 @@ impl RootView {
         );
         if SERVICE_ENABLED.load(Ordering::SeqCst) {
             view.notif_permission = crate::tray::check_notification_permission();
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let due = view
-                .settings
-                .last_update_check_unix
-                .is_none_or(|last| now_secs.saturating_sub(last) >= AUTO_UPDATE_INTERVAL_SECS);
-            if due {
-                view.settings.last_update_check_unix = Some(now_secs);
-                view.settings.save();
-                view.check_for_update(cx);
+            if view.settings.auto_check_updates {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let due = view
+                    .settings
+                    .last_update_check_unix
+                    .is_none_or(|last| now_secs.saturating_sub(last) >= AUTO_UPDATE_INTERVAL_SECS);
+                if due {
+                    view.settings.last_update_check_unix = Some(now_secs);
+                    view.settings.save();
+                    view.start_update_check(view.settings.auto_download_updates, cx);
+                }
             }
         }
         cx.observe_window_activation(window, |this, window, _cx| {
@@ -902,7 +889,9 @@ impl RootView {
             shelf_window: None,
             shelf_visible: false,
             shelf_hide_at: None,
-            update_state: UpdateState::Idle,
+            update_state: crate::update::UpdateTaskSnapshot::Idle,
+            last_announced_update: None,
+            update_applying: false,
         };
 
         cx.observe_window_appearance(window, |this, _window, cx| {
@@ -3236,23 +3225,41 @@ impl RootView {
                 changed = true;
             }
         }
-        if UPDATE_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let result = UPDATE_RESULT.lock().ok().and_then(|mut guard| guard.take());
-            if let Some(result) = result {
-                self.update_state = match result {
-                    Ok(release) => {
-                        if crate::update::is_newer(&release.tag, env!("CARGO_PKG_VERSION")) {
-                            UpdateState::Available {
-                                version: release.tag,
-                                url: release.html_url,
-                            }
-                        } else {
-                            UpdateState::UpToDate(release.tag)
+        if SERVICE_ENABLED.load(Ordering::SeqCst) {
+            let next_update = crate::update::poll_state();
+            if next_update != self.update_state {
+                self.update_state = next_update.clone();
+                changed = true;
+                match next_update {
+                    crate::update::UpdateTaskSnapshot::ReadyToInstall {
+                        version,
+                        auto_apply,
+                        ..
+                    } => {
+                        if auto_apply {
+                            self.apply_staged_update(None);
+                        } else if self.last_announced_update.as_deref() != Some(version.as_str()) {
+                            self.last_announced_update = Some(version.clone());
+                            self.push_log(LogEntry::success(format!(
+                                "新版本 {version} 已自动下载并校验就绪，可前往「设置 → 关于」立即重启更新"
+                            )));
+                            self.banner = Some(Banner::transient(
+                                "更新已就绪",
+                                format!("新版本 {version} 已下载就绪，可前往设置重启更新"),
+                            ));
                         }
                     }
-                    Err(error) => UpdateState::Failed(error),
-                };
-                changed = true;
+                    crate::update::UpdateTaskSnapshot::Available { release }
+                        if self.last_announced_update.as_deref() != Some(release.tag.as_str()) =>
+                    {
+                        self.last_announced_update = Some(release.tag.clone());
+                        self.push_log(LogEntry::info(format!(
+                            "发现新版本 {}，可前往「设置 → 关于」下载并更新",
+                            release.tag
+                        )));
+                    }
+                    _ => {}
+                }
             }
         }
         for event in self.service.drain() {
@@ -4159,25 +4166,87 @@ impl RootView {
     }
 
     /// Starts a GitHub release lookup without blocking the UI thread.
-    fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateState::Checking)
-            || !SERVICE_ENABLED.load(Ordering::SeqCst)
-        {
+    fn start_update_check(&mut self, auto_download: bool, cx: &mut Context<Self>) {
+        if !SERVICE_ENABLED.load(Ordering::SeqCst) {
             return;
         }
-        self.update_state = UpdateState::Checking;
-        UPDATE_DONE.store(false, Ordering::SeqCst);
-        if let Ok(mut slot) = UPDATE_RESULT.lock() {
-            *slot = None;
-        }
-        std::thread::spawn(|| {
-            let result = crate::update::fetch_latest();
-            if let Ok(mut slot) = UPDATE_RESULT.lock() {
-                *slot = Some(result);
-            }
-            UPDATE_DONE.store(true, Ordering::SeqCst);
-        });
+        self.update_state = crate::update::start_check(env!("CARGO_PKG_VERSION"), auto_download);
         cx.notify();
+    }
+
+    /// Starts downloading, verifying, and staging the available release archive.
+    fn start_update_download(&mut self, auto_apply: bool, cx: &mut Context<Self>) {
+        if !SERVICE_ENABLED.load(Ordering::SeqCst) {
+            return;
+        }
+        let release = match &self.update_state {
+            crate::update::UpdateTaskSnapshot::Available { release } => Some(release.clone()),
+            _ => None,
+        };
+        match crate::update::start_download(release, auto_apply) {
+            Ok(snapshot) => {
+                self.update_state = snapshot;
+            }
+            Err(error) => {
+                self.push_log(LogEntry::warn(format!("启动更新下载失败：{error}")));
+                self.banner = Some(Banner::error(error.clone()));
+                self.update_state = crate::update::UpdateTaskSnapshot::Failed {
+                    message: error,
+                    release_url: Some(mc_core::update::RELEASES_URL.to_owned()),
+                    version: None,
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cancels an in-flight update download.
+    fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        if !SERVICE_ENABLED.load(Ordering::SeqCst) {
+            return;
+        }
+        self.update_state = crate::update::cancel_download();
+        cx.notify();
+    }
+
+    /// Replaces the running executable via `self-replace`, spawns the updated
+    /// version with `--wait-for-exit`, and initiates graceful shutdown.
+    fn apply_staged_update(&mut self, cx: Option<&mut Context<Self>>) {
+        if !SERVICE_ENABLED.load(Ordering::SeqCst) || self.update_applying {
+            return;
+        }
+        self.update_applying = true;
+        match crate::update::apply_staged_update() {
+            Ok(outcome) => {
+                self.update_state = crate::update::UpdateTaskSnapshot::Restarting {
+                    version: outcome.version.clone(),
+                };
+                self.push_log(LogEntry::success(format!(
+                    "已写入新版本 {}，正在重启 MiConnectLite…",
+                    outcome.version
+                )));
+                if outcome.should_exit {
+                    self.service.stop();
+                    if let Some(cx) = cx {
+                        crate::request_quit(cx);
+                        cx.notify();
+                    } else {
+                        crate::QUITTING.store(true, Ordering::SeqCst);
+                        crate::tray::request_app_quit();
+                    }
+                    return;
+                }
+            }
+            Err(error) => {
+                self.update_applying = false;
+                self.update_state = crate::update::poll_state();
+                self.push_log(LogEntry::warn(format!("应用更新失败：{error}")));
+                self.banner = Some(Banner::error(error));
+            }
+        }
+        if let Some(cx) = cx {
+            cx.notify();
+        }
     }
 
     /// Opens a path or URL with its default handler, without a console window.
@@ -6297,22 +6366,6 @@ impl RootView {
             this.set_launch_at_login(!this.settings.launch_at_login);
             cx.notify();
         });
-        let open_repo = cx.listener(|_this, _, _window, _cx| {
-            Self::open_external(REPO_URL);
-        });
-        let check_update = cx.listener(|this, _, _window, cx| {
-            this.check_for_update(cx);
-            cx.notify();
-        });
-        let release_url = match &self.update_state {
-            UpdateState::Available { url, .. } => Some(url.clone()),
-            _ => None,
-        };
-        let open_release = cx.listener(move |_this, _, _window, _cx| {
-            if let Some(url) = &release_url {
-                Self::open_external(url);
-            }
-        });
 
         let caption = |text: &str, colour| {
             ui::text(ui::CAPTION)
@@ -6820,87 +6873,329 @@ impl RootView {
                             .into_any_element(),
                     ],
                 ),
-                {
-                    let (update_text, update_colour) = match &self.update_state {
-                        UpdateState::Idle => {
-                            ("自动检查 GitHub 最新 Release".to_owned(), p.text_secondary)
-                        }
-                        UpdateState::Checking => ("正在检查更新…".to_owned(), p.text_secondary),
-                        UpdateState::UpToDate(tag) => {
-                            (format!("已是最新版本（{tag}）"), p.text_secondary)
-                        }
-                        UpdateState::Available { version, .. } => {
-                            (format!("发现新版本 {version}"), p.accent_text)
-                        }
-                        UpdateState::Failed(error) => {
-                            (format!("检查更新失败：{error}"), p.critical)
-                        }
-                    };
-                    let mut about: Vec<gpui::AnyElement> = vec![
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(ui::brand_logo("about-logo", 40.0))
-                            .child(ui::label_pair(
-                                "MiConnectLite",
-                                concat!("版本 ", env!("CARGO_PKG_VERSION"), " · 非官方的跨平台互操作客户端"),
-                                p,
-                            ))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("about-repo"),
-                                None,
-                                "GitHub",
-                                true,
-                                p,
-                                open_repo,
-                            ))
-                            .into_any_element(),
-                    ];
-                    about.push(
-                        div()
-                            .h(px(1.))
-                            .w_full()
-                            .bg(argb(p.divider))
-                            .into_any_element(),
-                    );
-                    let mut actions =
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(ui::button(
-                                "check-updates",
-                                if matches!(self.update_state, UpdateState::Checking) {
-                                    "检查中…"
-                                } else {
-                                    "检查更新"
-                                },
-                                ui::ButtonVariant::Standard,
-                                p,
-                                check_update,
-                            ));
-                    if matches!(self.update_state, UpdateState::Available { .. }) {
-                        actions = actions.child(ui::hyperlink_button(
-                            SharedString::from("open-update"),
-                            Some(ui::Icon::ArrowDownload),
-                            "打开下载页",
-                            true,
-                            p,
-                            open_release,
-                        ));
-                    }
-                    about.push(actions.into_any_element());
-                    about.push(caption(&update_text, update_colour));
-                    ui::card("card-about", p, about)
-                },
+                self.render_about_card(p, cx),
             ],
             None,
             p,
             cx,
         )
+    }
+
+    /// Maps an updater snapshot into caption text, color, and optional progress ratio.
+    fn describe_update_snapshot(
+        snapshot: &crate::update::UpdateTaskSnapshot,
+        p: &ui::Palette,
+    ) -> (String, u32, Option<f32>) {
+        use crate::update::UpdateTaskSnapshot as Snap;
+        match snapshot {
+            Snap::Idle => (
+                "支持自动检查、后台下载校验与一键替换重启".to_owned(),
+                p.text_secondary,
+                None,
+            ),
+            Snap::Checking => ("正在从 GitHub 检查更新…".to_owned(), p.text_secondary, None),
+            Snap::UpToDate { latest_tag } => {
+                let text = latest_tag.as_deref().map_or_else(
+                    || {
+                        format!(
+                            "当前版本 v{}（暂未发布正式 Release）",
+                            env!("CARGO_PKG_VERSION")
+                        )
+                    },
+                    |tag| format!("已是最新版本（{tag}）"),
+                );
+                (text, p.text_secondary, None)
+            }
+            Snap::Available { release } => {
+                let detail = if release.can_self_update() {
+                    format!("发现新版本 {}，可直接下载并自动替换更新", release.tag)
+                } else {
+                    format!("发现新版本 {}，请前往 GitHub 下载", release.tag)
+                };
+                (detail, p.accent_text, None)
+            }
+            Snap::Downloading {
+                version,
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                if *total_bytes > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let ratio = (*downloaded_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let pct = (ratio * 100.0).round() as u32;
+                    (
+                        format!(
+                            "正在下载 {version}… {pct}% ({} / {})",
+                            crate::update::format_bytes(*downloaded_bytes),
+                            crate::update::format_bytes(*total_bytes)
+                        ),
+                        p.accent_text,
+                        Some(ratio),
+                    )
+                } else {
+                    (
+                        format!(
+                            "正在下载 {version}… ({})",
+                            crate::update::format_bytes(*downloaded_bytes)
+                        ),
+                        p.accent_text,
+                        None,
+                    )
+                }
+            }
+            Snap::Verifying { version, .. } => (
+                format!("正在校验 {version} SHA-256 完整性…"),
+                p.accent_text,
+                Some(1.0),
+            ),
+            Snap::Extracting { version, .. } => (
+                format!("正在解压并验证 {version} 安装包…"),
+                p.accent_text,
+                Some(1.0),
+            ),
+            Snap::ReadyToInstall { version, .. } => (
+                format!("新版本 {version} 已下载并校验通过，重启即可替换更新"),
+                p.success,
+                None,
+            ),
+            Snap::Applying { version } => (
+                format!("正在替换当前程序为 {version}…"),
+                p.accent_text,
+                None,
+            ),
+            Snap::Restarting { version } => {
+                (format!("已写入 {version}，正在重启应用…"), p.success, None)
+            }
+            Snap::Failed { message, .. } => (format!("更新失败：{message}"), p.critical, None),
+        }
+    }
+
+    /// Renders the action buttons row for the Settings → About update card.
+    fn render_update_actions(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::update::UpdateTaskSnapshot as Snap;
+
+        let check_update = cx.listener(|this, _, _window, cx| {
+            this.start_update_check(false, cx);
+        });
+        let download_update = cx.listener(|this, _, _window, cx| {
+            this.start_update_download(true, cx);
+        });
+        let cancel_update = cx.listener(|this, _, _window, cx| {
+            this.cancel_update_download(cx);
+        });
+        let apply_update = cx.listener(|this, _, _window, cx| {
+            this.apply_staged_update(Some(cx));
+        });
+        let release_url = match &self.update_state {
+            Snap::Available { release } => Some(release.html_url.clone()),
+            Snap::ReadyToInstall { release_url, .. } => Some(release_url.clone()),
+            Snap::Failed { release_url, .. } => release_url.clone(),
+            _ => None,
+        };
+        let open_release = cx.listener(move |_this, _, _window, _cx| {
+            if let Some(url) = &release_url {
+                Self::open_external(url);
+            }
+        });
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.));
+        match &self.update_state {
+            Snap::Available { release } => {
+                if release.can_self_update() {
+                    actions = actions.child(ui::button(
+                        "download-update",
+                        "下载并更新",
+                        ui::ButtonVariant::Accent,
+                        p,
+                        download_update,
+                    ));
+                }
+                actions = actions
+                    .child(ui::button(
+                        "check-updates",
+                        "检查更新",
+                        ui::ButtonVariant::Standard,
+                        p,
+                        check_update,
+                    ))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("open-update"),
+                        Some(ui::Icon::ArrowDownload),
+                        "打开下载页",
+                        true,
+                        p,
+                        open_release,
+                    ));
+            }
+            Snap::Downloading { .. } | Snap::Verifying { .. } | Snap::Extracting { .. } => {
+                actions = actions.child(ui::button(
+                    "cancel-update",
+                    "取消下载",
+                    ui::ButtonVariant::Standard,
+                    p,
+                    cancel_update,
+                ));
+            }
+            Snap::ReadyToInstall { .. } => {
+                actions = actions
+                    .child(ui::button(
+                        "apply-update",
+                        "立即重启更新",
+                        ui::ButtonVariant::Accent,
+                        p,
+                        apply_update,
+                    ))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("open-update"),
+                        Some(ui::Icon::ArrowDownload),
+                        "查看发布页",
+                        true,
+                        p,
+                        open_release,
+                    ));
+            }
+            Snap::Applying { .. } | Snap::Restarting { .. } => {}
+            Snap::Idle | Snap::Checking | Snap::UpToDate { .. } | Snap::Failed { .. } => {
+                actions = actions.child(ui::button(
+                    "check-updates",
+                    if matches!(self.update_state, Snap::Checking) {
+                        "检查中…"
+                    } else {
+                        "检查更新"
+                    },
+                    ui::ButtonVariant::Standard,
+                    p,
+                    check_update,
+                ));
+                if matches!(
+                    self.update_state,
+                    Snap::Failed {
+                        release_url: Some(_),
+                        ..
+                    }
+                ) {
+                    actions = actions.child(ui::hyperlink_button(
+                        SharedString::from("open-update"),
+                        Some(ui::Icon::ArrowDownload),
+                        "打开下载页",
+                        true,
+                        p,
+                        open_release,
+                    ));
+                }
+            }
+        }
+        actions.into_any_element()
+    }
+
+    /// Renders the Settings → About & Self-Update card.
+    fn render_about_card(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let open_repo = cx.listener(|_this, _, _window, _cx| {
+            Self::open_external(REPO_URL);
+        });
+        let toggle_auto_check = cx.listener(|this, _, _window, cx| {
+            this.settings.auto_check_updates = !this.settings.auto_check_updates;
+            if !this.settings.auto_check_updates {
+                this.settings.auto_download_updates = false;
+            }
+            this.settings.save();
+            cx.notify();
+        });
+        let toggle_auto_download = cx.listener(|this, _, _window, cx| {
+            this.settings.auto_download_updates = !this.settings.auto_download_updates;
+            if this.settings.auto_download_updates {
+                this.settings.auto_check_updates = true;
+            }
+            this.settings.save();
+            cx.notify();
+        });
+
+        let (update_text, update_colour, progress_ratio) =
+            Self::describe_update_snapshot(&self.update_state, p);
+
+        let mut about: Vec<gpui::AnyElement> = vec![
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .child(ui::brand_logo("about-logo", 40.0))
+                .child(ui::label_pair(
+                    "MiConnectLite",
+                    concat!(
+                        "版本 ",
+                        env!("CARGO_PKG_VERSION"),
+                        " · 非官方的跨平台互操作客户端"
+                    ),
+                    p,
+                ))
+                .child(ui::hyperlink_button(
+                    SharedString::from("about-repo"),
+                    None,
+                    "GitHub",
+                    true,
+                    p,
+                    open_repo,
+                ))
+                .into_any_element(),
+            ui::divider(p),
+            self.switch_row(
+                "auto-check-updates",
+                ("自动检查更新", "启动时及每 24 小时自动检查 GitHub 最新版本"),
+                self.settings.auto_check_updates,
+                p,
+                toggle_auto_check,
+                cx,
+            ),
+            ui::divider(p),
+            self.switch_row(
+                "auto-download-updates",
+                (
+                    "发现更新后自动下载",
+                    "后台自动下载并校验新版本，就绪后一键重启替换",
+                ),
+                self.settings.auto_download_updates,
+                p,
+                toggle_auto_download,
+                cx,
+            ),
+            ui::divider(p),
+            self.render_update_actions(p, cx),
+        ];
+
+        if let Some(ratio) = progress_ratio {
+            about.push(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(argb(p.divider))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(ratio))
+                            .rounded(px(2.))
+                            .bg(argb(p.accent)),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        about.push(
+            ui::text(ui::CAPTION)
+                .text_color(argb(update_colour))
+                .child(update_text)
+                .into_any_element(),
+        );
+        ui::card("card-about", p, about)
     }
 
     /// The persistent scroll handle for a page.
@@ -9490,25 +9785,56 @@ mod headless {
     fn update_card_shows_status_and_download_link() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         panel.with(|view, _| {
-            view.update_state = UpdateState::Available {
-                version: "v9.9.9".to_owned(),
-                url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9".to_owned(),
+            view.update_state = crate::update::UpdateTaskSnapshot::Available {
+                release: mc_core::update::ReleaseInfo {
+                    tag: "v9.9.9".to_owned(),
+                    name: Some("v9.9.9".to_owned()),
+                    html_url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9"
+                        .to_owned(),
+                    notes: None,
+                    asset: Some(mc_core::update::ReleaseAsset {
+                        name: "MiConnectLite-9.9.9-windows-x86_64.zip".to_owned(),
+                        download_url: "https://github.com/CakeAL/mi-connect-lite/releases/download/v9.9.9/MiConnectLite-9.9.9-windows-x86_64.zip".to_owned(),
+                        size: 20_000_000,
+                    }),
+                    checksums_url: Some(
+                        "https://github.com/CakeAL/mi-connect-lite/releases/download/v9.9.9/SHA256SUMS.txt"
+                            .to_owned(),
+                    ),
+                },
             };
         });
         panel.open_tab(Tab::Settings);
         panel.scroll(page_selector(Tab::Settings), -100.0);
         let page = panel.bounds(page_selector(Tab::Settings));
         let card = panel.bounds("card-about");
+        let download = panel.bounds("download-update");
         let check = panel.bounds("check-updates");
         let link = panel.bounds("open-update");
+        assert!(top(download) >= top(card) && bottom(download) <= bottom(card));
         assert!(top(check) >= top(card) && bottom(check) <= bottom(card));
         assert!(top(link) >= top(card) && bottom(link) <= bottom(card));
         assert!(
-            top(check) >= top(page) && bottom(link) <= bottom(page),
-            "update controls should scroll into the page: check={check:?} link={link:?} page={page:?}"
+            top(download) >= top(page) && bottom(link) <= bottom(page),
+            "update controls should scroll into the page: download={download:?} check={check:?} link={link:?} page={page:?}"
         );
 
-        panel.with(|view, _| view.update_state = UpdateState::UpToDate("v0.2.0".to_owned()));
+        panel.with(|view, _| {
+            view.update_state = crate::update::UpdateTaskSnapshot::ReadyToInstall {
+                version: "v9.9.9".to_owned(),
+                release_url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9"
+                    .to_owned(),
+                staged_path: "C:\\temp\\MiConnectLite.exe".to_owned(),
+                auto_apply: false,
+            };
+        });
+        assert!(panel.find("apply-update").is_some());
+
+        panel.with(|view, _| {
+            view.update_state = crate::update::UpdateTaskSnapshot::UpToDate {
+                latest_tag: Some("v0.2.0".to_owned()),
+            };
+        });
         assert!(panel.find("check-updates").is_some());
         assert!(
             panel.find("open-update").is_none(),

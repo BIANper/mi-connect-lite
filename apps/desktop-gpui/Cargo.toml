@@ -25,7 +25,6 @@ gpui = { package = "gpui-fast", version = "0.1.25" }
 gpui_platform = { package = "gpui-fast-platform", version = "0.1.25", features = ["windows-manifest-provided-by-host"] }
 raw-window-handle = "0.6"
 rfd = "0.18"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Matches `gpui-fast-d3d11`'s `windows-core` version so we can safely downcast
@@ -89,11 +88,6 @@ sha2 = "0.11"
 # code so a plain `cargo build` is usable for real mirroring too.
 [profile.dev]
 opt-level = 2
-
-# build.ps1 uses the NASM-free C fallback in debug. aws-lc-sys rejects
-# opt-level 2 in that mode. Keep the video pipeline optimised.
-[profile.dev.package.aws-lc-sys]
-opt-level = 0
 
 [profile.release]
 lto = "thin"

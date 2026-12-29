@@ -162,6 +162,13 @@ pub struct Settings {
     /// Full custom notification preferences (style, sound, duration, per-event toggles).
     #[serde(default)]
     pub notification_prefs: mc_core::notification_center::NotificationPreferences,
+    /// Whether the app periodically checks GitHub for newer releases.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Whether newly discovered releases are downloaded and verified automatically
+    /// in the background so restarting applies them immediately.
+    #[serde(default = "default_true")]
+    pub auto_download_updates: bool,
     /// Unix timestamp (seconds) of the last automatic GitHub release check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check_unix: Option<u64>,
@@ -230,6 +237,8 @@ impl Default for Settings {
             windows_hello_unlock: true,
             notification_style: mc_core::file_notification::NotificationStyle::Custom,
             notification_prefs: mc_core::notification_center::NotificationPreferences::default(),
+            auto_check_updates: true,
+            auto_download_updates: true,
             last_update_check_unix: None,
         }
     }

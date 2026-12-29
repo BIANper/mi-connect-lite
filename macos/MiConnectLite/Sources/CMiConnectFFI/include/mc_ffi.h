@@ -132,7 +132,7 @@ char *mc_notification_center_request(const char *request);
 /* Selectable Lyra device identity options/set/enroll. Free the JSON with mc_string_free. */
 char *mc_device_identity_request(const char *request);
 
-/* Shared GitHub release version comparison & response evaluation. Free the JSON with mc_string_free. */
+/* Shared GitHub release updater (compare, evaluate, check, download, poll, cancel, apply, cleanup). Free the JSON with mc_string_free. */
 char *mc_update_request(const char *request);
 
 /**

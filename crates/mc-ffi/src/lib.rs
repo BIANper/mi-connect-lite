@@ -541,6 +541,26 @@ enum UpdateRequest {
         body: String,
         current_version: String,
     },
+    CheckLatest {
+        current_version: String,
+    },
+    StartCheck {
+        current_version: String,
+        #[serde(default)]
+        auto_download: bool,
+    },
+    StartDownload {
+        #[serde(default)]
+        release: Option<mc_core::update::ReleaseInfo>,
+        #[serde(default)]
+        auto_apply: bool,
+    },
+    PollState,
+    CancelDownload,
+    ApplyStaged,
+    CleanupStale {
+        current_version: String,
+    },
 }
 
 fn update_request_value(input: &str) -> Result<Value, String> {
@@ -564,6 +584,39 @@ fn update_request_value(input: &str) -> Result<Value, String> {
             &current_version,
         ))
         .map_err(|e| e.to_string()),
+        UpdateRequest::CheckLatest { current_version } => {
+            serde_json::to_value(mc_core::update::check_latest_release(&current_version))
+                .map_err(|e| e.to_string())
+        }
+        UpdateRequest::StartCheck {
+            current_version,
+            auto_download,
+        } => serde_json::to_value(mc_core::update::start_check(
+            &current_version,
+            auto_download,
+        ))
+        .map_err(|e| e.to_string()),
+        UpdateRequest::StartDownload {
+            release,
+            auto_apply,
+        } => {
+            let snap = mc_core::update::start_download(release, auto_apply)?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        UpdateRequest::PollState => {
+            serde_json::to_value(mc_core::update::poll_state()).map_err(|e| e.to_string())
+        }
+        UpdateRequest::CancelDownload => {
+            serde_json::to_value(mc_core::update::cancel_download()).map_err(|e| e.to_string())
+        }
+        UpdateRequest::ApplyStaged => {
+            let outcome = mc_core::update::apply_staged_update()?;
+            serde_json::to_value(outcome).map_err(|e| e.to_string())
+        }
+        UpdateRequest::CleanupStale { current_version } => {
+            mc_core::update::cleanup_stale_updates(&current_version);
+            Ok(json!({ "cleaned": true }))
+        }
     }
 }
 
@@ -3482,6 +3535,25 @@ mod tests {
         );
         assert_eq!(notif["isUpdate"], false);
         assert!(flushed["nextFlushDelaySecs"].is_null());
+    }
+
+    #[test]
+    fn update_request_handles_state_and_cleanup_operations() {
+        let cmp = update_request_value(
+            &json!({ "operation": "compare", "lhs": "0.3.1", "rhs": "0.3.0" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(cmp, 1);
+
+        let polled =
+            update_request_value(&json!({ "operation": "poll_state" }).to_string()).unwrap();
+        assert!(polled.get("phase").and_then(Value::as_str).is_some());
+
+        let cleaned = update_request_value(
+            &json!({ "operation": "cleanup_stale", "current_version": "0.3.0" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(cleaned["cleaned"], true);
     }
 
     #[test]

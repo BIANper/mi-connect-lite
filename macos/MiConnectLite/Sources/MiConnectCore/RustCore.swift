@@ -684,12 +684,105 @@ public enum RustCore {
         }
     }
 
+    public struct ReleaseAssetInfo: Codable, Equatable, Sendable {
+        public let name: String
+        public let downloadUrl: String
+        public let size: UInt64
+
+        public init(name: String, downloadUrl: String, size: UInt64) {
+            self.name = name
+            self.downloadUrl = downloadUrl
+            self.size = size
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case name
+            case downloadUrl = "download_url"
+            case size
+        }
+    }
+
+    public struct ReleaseInfoPayload: Codable, Equatable, Sendable {
+        public let tag: String
+        public let name: String?
+        public let htmlUrl: String
+        public let notes: String?
+        public let asset: ReleaseAssetInfo?
+        public let checksumsUrl: String?
+
+        public var canSelfUpdate: Bool {
+            asset != nil && checksumsUrl != nil
+        }
+
+        public init(
+            tag: String,
+            name: String? = nil,
+            htmlUrl: String,
+            notes: String? = nil,
+            asset: ReleaseAssetInfo? = nil,
+            checksumsUrl: String? = nil
+        ) {
+            self.tag = tag
+            self.name = name
+            self.htmlUrl = htmlUrl
+            self.notes = notes
+            self.asset = asset
+            self.checksumsUrl = checksumsUrl
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case tag
+            case name
+            case htmlUrl = "html_url"
+            case notes
+            case asset
+            case checksumsUrl = "checksums_url"
+        }
+    }
+
+    public struct UpdateTaskSnapshotPayload: Decodable, Equatable, Sendable {
+        public let phase: String
+        public let latestTag: String?
+        public let release: ReleaseInfoPayload?
+        public let version: String?
+        public let downloadedBytes: UInt64?
+        public let totalBytes: UInt64?
+        public let autoApply: Bool?
+        public let releaseUrl: String?
+        public let stagedPath: String?
+        public let message: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case phase
+            case latestTag = "latest_tag"
+            case release
+            case version
+            case downloadedBytes = "downloaded_bytes"
+            case totalBytes = "total_bytes"
+            case autoApply = "auto_apply"
+            case releaseUrl = "release_url"
+            case stagedPath = "staged_path"
+            case message
+        }
+    }
+
+    public struct UpdateApplyOutcome: Decodable, Equatable, Sendable {
+        public let shouldExit: Bool
+        public let version: String
+
+        private enum CodingKeys: String, CodingKey {
+            case shouldExit = "should_exit"
+            case version
+        }
+    }
+
     struct UpdateEvaluationResponse: Decodable, Sendable {
         let state: String
         let latestTag: String?
         let latestVersion: String?
         let releaseUrl: String?
         let title: String?
+        let release: ReleaseInfoPayload?
         let message: String?
 
         private enum CodingKeys: String, CodingKey {
@@ -698,6 +791,7 @@ public enum RustCore {
             case latestVersion = "latest_version"
             case releaseUrl = "release_url"
             case title
+            case release
             case message
         }
     }
@@ -731,6 +825,71 @@ public enum RustCore {
             body: body,
             current_version: currentVersion
         ))
+    }
+
+    static func checkLatestRelease(currentVersion: String) throws -> UpdateEvaluationResponse {
+        struct Request: Encodable {
+            let operation = "check_latest"
+            let current_version: String
+        }
+        return try updateRequest(Request(current_version: currentVersion))
+    }
+
+    public static func startUpdateCheck(
+        currentVersion: String,
+        autoDownload: Bool
+    ) throws -> UpdateTaskSnapshotPayload {
+        struct Request: Encodable {
+            let operation = "start_check"
+            let current_version: String
+            let auto_download: Bool
+        }
+        return try updateRequest(Request(
+            current_version: currentVersion,
+            auto_download: autoDownload
+        ))
+    }
+
+    public static func startUpdateDownload(
+        release: ReleaseInfoPayload?,
+        autoApply: Bool
+    ) throws -> UpdateTaskSnapshotPayload {
+        struct Request: Encodable {
+            let operation = "start_download"
+            let release: ReleaseInfoPayload?
+            let auto_apply: Bool
+        }
+        return try updateRequest(Request(release: release, auto_apply: autoApply))
+    }
+
+    public static func pollUpdateState() throws -> UpdateTaskSnapshotPayload {
+        struct Request: Encodable {
+            let operation = "poll_state"
+        }
+        return try updateRequest(Request())
+    }
+
+    public static func cancelUpdateDownload() throws -> UpdateTaskSnapshotPayload {
+        struct Request: Encodable {
+            let operation = "cancel_download"
+        }
+        return try updateRequest(Request())
+    }
+
+    public static func applyStagedUpdate() throws -> UpdateApplyOutcome {
+        struct Request: Encodable {
+            let operation = "apply_staged"
+        }
+        return try updateRequest(Request())
+    }
+
+    public static func cleanupStaleUpdates(currentVersion: String) {
+        struct Request: Encodable {
+            let operation = "cleanup_stale"
+            let current_version: String
+        }
+        struct Response: Decodable { let cleaned: Bool }
+        let _: Response? = try? updateRequest(Request(current_version: currentVersion))
     }
 
     private static func fileNotificationRequest<Input: Encodable, Output: Decodable>(

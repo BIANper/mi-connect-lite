@@ -1,40 +1,34 @@
-//! GitHub release update check for the Windows shell.
+//! Thin Windows wrapper around [`mc_core::update`].
 //!
-//! Parsing, URL validation, version comparison, and HTTP status mapping live in
-//! [`mc_core::update`] so Windows and macOS stay identical.
+//! All release parsing, asset matching, HTTPS streaming downloads,
+//! `SHA256SUMS.txt` verification, ZIP extraction, and `self-replace` execution
+//! live in [`mc_core::update`] so Windows and macOS stay identical.
 
-use std::time::Duration;
+pub use mc_core::update::{
+    DEFAULT_AUTO_CHECK_INTERVAL_SECS, UpdateTaskSnapshot, apply_staged_update, cancel_download,
+    poll_state, start_check, start_download,
+};
 
-pub use mc_core::update::{ReleaseInfo, is_newer};
-
-/// Fetches the latest GitHub release on a background thread.
-pub fn fetch_latest() -> Result<ReleaseInfo, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(concat!("MiConnectLite/", env!("CARGO_PKG_VERSION")))
-        .timeout_global(Some(Duration::from_secs(10)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let response = agent
-        .get(mc_core::update::LATEST_RELEASE_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|error| format!("网络请求失败：{error}"))?;
-    let status = response.status().as_u16();
-    let body = response
-        .into_body()
-        .read_to_string()
-        .map_err(|error| format!("读取响应失败：{error}"))?;
-    if status != 200 {
-        return Err(mc_core::update::http_status_error(status));
+/// Formats a byte count into a compact human-readable string (`B`, `KB`, `MB`).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
     }
-    mc_core::update::parse_release_json(&body)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ReleaseInfo, is_newer};
-    use mc_core::update::parse_release_json;
+    use super::format_bytes;
+    use mc_core::update::{ReleaseInfo, is_newer, parse_release_json};
 
     #[test]
     fn compares_dotted_versions_and_ignores_v_prefix() {
@@ -58,6 +52,9 @@ mod tests {
                 name: None,
                 html_url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0"
                     .to_owned(),
+                notes: None,
+                asset: None,
+                checksums_url: None,
             }
         );
         let fallback =
@@ -65,5 +62,12 @@ mod tests {
                 .expect("release with fallback url");
         assert!(fallback.html_url.starts_with("https://github.com/"));
         assert!(parse_release_json(r#"{"html_url":"https://github.com/x"}"#).is_err());
+    }
+
+    #[test]
+    fn formats_download_sizes() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MB");
     }
 }

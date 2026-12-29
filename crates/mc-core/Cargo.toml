@@ -8,8 +8,15 @@ repository.workspace = true
 
 [dependencies]
 mc-ble.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+zip.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+self-replace.workspace = true
 
 [lints]
 workspace = true

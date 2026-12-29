@@ -1168,3 +1168,35 @@ func mirrorStatusPillExpandsForErrorMessagesWithoutOverflowingCanvas() throws {
     #expect(controller.statusLabel.frame.width >= 220)
     #expect(controller.statusPill.frame.width <= 442)
 }
+
+@Test
+func rustUpdaterBridgeParsesAssetsAndMapsLifecycleSnapshots() throws {
+    let payload = #"{"tag_name":"v9.9.9","name":"Release 9.9.9","html_url":"https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9","assets":[{"name":"MiConnectLite-9.9.9-macos-arm64.zip","size":10485760,"browser_download_url":"https://github.com/CakeAL/mi-connect-lite/releases/download/v9.9.9/MiConnectLite-9.9.9-macos-arm64.zip"},{"name":"MiConnectLite-9.9.9-macos-x86_64.zip","size":10485760,"browser_download_url":"https://github.com/CakeAL/mi-connect-lite/releases/download/v9.9.9/MiConnectLite-9.9.9-macos-x86_64.zip"},{"name":"SHA256SUMS.txt","size":256,"browser_download_url":"https://github.com/CakeAL/mi-connect-lite/releases/download/v9.9.9/SHA256SUMS.txt"}]}"#
+    let evaluated = try RustCore.evaluateReleaseResponse(
+        status: 200,
+        body: payload,
+        currentVersion: "0.3.0"
+    )
+    #expect(evaluated.state == "update_available")
+    #expect(evaluated.release?.canSelfUpdate == true)
+    #expect(evaluated.release?.asset?.size == 10_485_760)
+
+    let polled = try RustCore.pollUpdateState()
+    #expect(!polled.phase.isEmpty)
+    RustCore.cleanupStaleUpdates(currentVersion: "0.3.0")
+
+    let readyJSON = #"{"phase":"ready_to_install","version":"v9.9.9","release_url":"https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9","staged_path":"/tmp/MiConnectLite.app","auto_apply":false}"#
+    let readySnap = try JSONDecoder().decode(
+        RustCore.UpdateTaskSnapshotPayload.self,
+        from: Data(readyJSON.utf8)
+    )
+    let mapped = UpdateChecker.mapSnapshot(readySnap, currentVersion: "0.3.0")
+    #expect(
+        mapped == .readyToInstall(
+            version: "v9.9.9",
+            releaseURL: URL(string: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9")!,
+            autoApply: false
+        )
+    )
+    #expect(UpdateChecker.formatBytes(10 * 1024 * 1024) == "10.0 MB")
+}

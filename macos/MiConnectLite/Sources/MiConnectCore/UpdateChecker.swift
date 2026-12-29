@@ -33,8 +33,23 @@ public enum UpdateCheckState: Equatable, Sendable {
     case idle
     case checking
     case upToDate(currentVersion: String, latestTag: String?)
-    case updateAvailable(latestVersion: String, releaseURL: URL, title: String?)
-    case failed(String)
+    case updateAvailable(release: RustCore.ReleaseInfoPayload)
+    case downloading(version: String, downloadedBytes: UInt64, totalBytes: UInt64, autoApply: Bool)
+    case verifying(version: String, autoApply: Bool)
+    case extracting(version: String, autoApply: Bool)
+    case readyToInstall(version: String, releaseURL: URL, autoApply: Bool)
+    case applying(version: String)
+    case restarting(version: String)
+    case failed(message: String, releaseURL: URL?)
+
+    public var isBusy: Bool {
+        switch self {
+        case .checking, .downloading, .verifying, .extracting, .applying, .restarting:
+            return true
+        case .idle, .upToDate, .updateAvailable, .readyToInstall, .failed:
+            return false
+        }
+    }
 }
 
 public func compareSemanticVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
@@ -42,45 +57,100 @@ public func compareSemanticVersions(_ lhs: String, _ rhs: String) -> ComparisonR
 }
 
 public enum UpdateChecker {
+    public static func formatBytes(_ bytes: UInt64) -> String {
+        let value = Double(bytes)
+        let mb = 1024.0 * 1024.0
+        let kb = 1024.0
+        if value >= mb {
+            return String(format: "%.1f MB", value / mb)
+        }
+        if value >= kb {
+            return String(format: "%.0f KB", value / kb)
+        }
+        return "\(bytes) B"
+    }
+
+    public static func mapSnapshot(
+        _ snapshot: RustCore.UpdateTaskSnapshotPayload,
+        currentVersion: String = AppMetadata.currentVersion
+    ) -> UpdateCheckState {
+        switch snapshot.phase {
+        case "idle":
+            return .idle
+        case "checking":
+            return .checking
+        case "up_to_date":
+            return .upToDate(currentVersion: currentVersion, latestTag: snapshot.latestTag)
+        case "available":
+            if let release = snapshot.release {
+                return .updateAvailable(release: release)
+            }
+            let fallback = RustCore.ReleaseInfoPayload(
+                tag: snapshot.version ?? "",
+                htmlUrl: snapshot.releaseUrl ?? AppMetadata.githubReleasesURL.absoluteString
+            )
+            return .updateAvailable(release: fallback)
+        case "downloading":
+            return .downloading(
+                version: snapshot.version ?? "",
+                downloadedBytes: snapshot.downloadedBytes ?? 0,
+                totalBytes: snapshot.totalBytes ?? 0,
+                autoApply: snapshot.autoApply ?? false
+            )
+        case "verifying":
+            return .verifying(
+                version: snapshot.version ?? "",
+                autoApply: snapshot.autoApply ?? false
+            )
+        case "extracting":
+            return .extracting(
+                version: snapshot.version ?? "",
+                autoApply: snapshot.autoApply ?? false
+            )
+        case "ready_to_install":
+            let url = snapshot.releaseUrl.flatMap(URL.init(string:)) ?? AppMetadata.githubReleasesURL
+            return .readyToInstall(
+                version: snapshot.version ?? "",
+                releaseURL: url,
+                autoApply: snapshot.autoApply ?? false
+            )
+        case "applying":
+            return .applying(version: snapshot.version ?? "")
+        case "restarting":
+            return .restarting(version: snapshot.version ?? "")
+        case "failed":
+            let url = snapshot.releaseUrl.flatMap(URL.init(string:))
+            return .failed(message: snapshot.message ?? "更新失败", releaseURL: url)
+        default:
+            return .idle
+        }
+    }
+
     public static func checkLatestRelease(
         currentVersion: String = AppMetadata.currentVersion
     ) async -> UpdateCheckState {
-        var request = URLRequest(url: AppMetadata.latestReleaseAPIURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 10
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("MiConnectLite/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.invalidateAndCancel() }
-
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                return .failed("GitHub 响应格式异常")
+        await Task.detached(priority: .utility) {
+            do {
+                let evaluated = try RustCore.checkLatestRelease(currentVersion: currentVersion)
+                switch evaluated.state {
+                case "update_available":
+                    if let release = evaluated.release {
+                        return UpdateCheckState.updateAvailable(release: release)
+                    }
+                    let fallback = RustCore.ReleaseInfoPayload(
+                        tag: evaluated.latestVersion ?? "",
+                        name: evaluated.title,
+                        htmlUrl: evaluated.releaseUrl ?? AppMetadata.githubReleasesURL.absoluteString
+                    )
+                    return .updateAvailable(release: fallback)
+                case "up_to_date":
+                    return .upToDate(currentVersion: currentVersion, latestTag: evaluated.latestTag)
+                default:
+                    return .failed(message: evaluated.message ?? "检查更新失败", releaseURL: nil)
+                }
+            } catch {
+                return .failed(message: "无法连接 GitHub：\(error.localizedDescription)", releaseURL: nil)
             }
-            let body = String(decoding: data, as: UTF8.self)
-            let evaluated = try RustCore.evaluateReleaseResponse(
-                status: http.statusCode,
-                body: body,
-                currentVersion: currentVersion
-            )
-            switch evaluated.state {
-            case "update_available":
-                let version = evaluated.latestVersion ?? ""
-                let url = evaluated.releaseUrl.flatMap(URL.init(string:)) ?? AppMetadata.githubReleasesURL
-                return .updateAvailable(
-                    latestVersion: version,
-                    releaseURL: url,
-                    title: evaluated.title
-                )
-            case "up_to_date":
-                return .upToDate(currentVersion: currentVersion, latestTag: evaluated.latestTag)
-            default:
-                return .failed(evaluated.message ?? "检查更新失败（HTTP \(http.statusCode)）")
-            }
-        } catch {
-            return .failed("无法连接 GitHub：\(error.localizedDescription)")
-        }
+        }.value
     }
 }

@@ -1509,6 +1509,16 @@ public struct PopoverRootView: View {
                 Spacer()
             }
 
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("自动检查更新（每 24 小时）", isOn: $appModel.autoCheckUpdates)
+                    .font(.system(size: 11))
+                Toggle("发现更新后自动下载并校验", isOn: $appModel.autoDownloadUpdates)
+                    .font(.system(size: 11))
+                    .disabled(!appModel.autoCheckUpdates)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+
             HStack(spacing: 8) {
                 Button {
                     appModel.openGitHubRepository()
@@ -1519,31 +1529,80 @@ public struct PopoverRootView: View {
                 .miGlassControlButton()
                 .controlSize(.small)
 
-                Button {
-                    appModel.checkForUpdates()
-                } label: {
-                    HStack(spacing: 5) {
-                        if case .checking = appModel.updateState {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                        }
-                        Text("检查更新")
-                    }
-                    .font(.system(size: 11))
-                }
-                .miGlassControlButton()
-                .controlSize(.small)
-                .disabled(appModel.updateState == .checking)
+                updatePrimaryActionButtons
 
                 Spacer()
             }
 
             updateStatusView
-            Text("每 7 天自动检查更新")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var updatePrimaryActionButtons: some View {
+        switch appModel.updateState {
+        case let .updateAvailable(release):
+            if release.canSelfUpdate {
+                Button {
+                    appModel.downloadAndInstallUpdate()
+                } label: {
+                    Label("下载并更新", systemImage: "arrow.down.circle.fill")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .miGlassControlButton(prominent: true)
+                .controlSize(.small)
+            }
+            Button {
+                appModel.checkForUpdates()
+            } label: {
+                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 11))
+            }
+            .miGlassControlButton()
+            .controlSize(.small)
+        case .downloading, .verifying, .extracting:
+            Button {
+                appModel.cancelUpdateDownload()
+            } label: {
+                Label("取消下载", systemImage: "xmark.circle")
+                    .font(.system(size: 11))
+            }
+            .miGlassControlButton()
+            .controlSize(.small)
+        case .readyToInstall:
+            Button {
+                appModel.applyStagedUpdate()
+            } label: {
+                Label("立即重启更新", systemImage: "arrow.clockwise.circle.fill")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .miGlassControlButton(prominent: true)
+            .controlSize(.small)
+        case .applying, .restarting:
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("正在更新…")
+                    .font(.system(size: 11))
+            }
+        case .idle, .checking, .upToDate, .failed:
+            Button {
+                appModel.checkForUpdates()
+            } label: {
+                HStack(spacing: 5) {
+                    if case .checking = appModel.updateState {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                    Text("检查更新")
+                }
+                .font(.system(size: 11))
+            }
+            .miGlassControlButton()
+            .controlSize(.small)
+            .disabled(appModel.updateState.isBusy)
         }
     }
 
@@ -1551,7 +1610,9 @@ public struct PopoverRootView: View {
     private var updateStatusView: some View {
         switch appModel.updateState {
         case .idle:
-            EmptyView()
+            Text("支持自动检查、后台 SHA-256 校验下载与一键替换重启")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
         case .checking:
             Text("正在从 GitHub 检查更新…")
                 .font(.system(size: 10))
@@ -1564,23 +1625,93 @@ public struct PopoverRootView: View {
             )
             .font(.system(size: 10))
             .foregroundStyle(.secondary)
-        case let .updateAvailable(latest, url, _):
+        case let .updateAvailable(release):
             HStack(spacing: 6) {
-                Text("发现新版本 \(latest)")
+                Text(
+                    release.canSelfUpdate
+                        ? "发现新版本 \(release.tag)，可直接下载并替换当前应用"
+                        : "发现新版本 \(release.tag)"
+                )
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.green)
+                Spacer()
+                if let url = URL(string: release.htmlUrl) {
+                    Button("发布页") {
+                        appModel.openURL(url)
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10, weight: .medium))
+                }
+            }
+        case let .downloading(version, downloaded, total, _):
+            VStack(alignment: .leading, spacing: 4) {
+                if total > 0 {
+                    let fraction = min(max(Double(downloaded) / Double(total), 0), 1)
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                    Text(
+                        "正在下载 \(version)… \(Int((fraction * 100).rounded()))% (\(UpdateChecker.formatBytes(downloaded)) / \(UpdateChecker.formatBytes(total)))"
+                    )
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                } else {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("正在下载 \(version)… (\(UpdateChecker.formatBytes(downloaded)))")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        case let .verifying(version, _):
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: 1.0)
+                    .progressViewStyle(.linear)
+                Text("正在校验 \(version) SHA-256 完整性…")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        case let .extracting(version, _):
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: 1.0)
+                    .progressViewStyle(.linear)
+                Text("正在解压并验证 \(version) 应用签名…")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        case let .readyToInstall(version, url, _):
+            HStack(spacing: 6) {
+                Text("新版本 \(version) 已校验就绪，点击「立即重启更新」完成替换")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.green)
                 Spacer()
-                Button("前往下载") {
+                Button("发布页") {
                     appModel.openURL(url)
                 }
                 .buttonStyle(.link)
                 .font(.system(size: 10, weight: .medium))
             }
-        case let .failed(message):
-            Text(message)
+        case let .applying(version):
+            Text("正在替换当前应用为 \(version)…")
                 .font(.system(size: 10))
-                .foregroundStyle(.orange)
-                .lineLimit(2)
+                .foregroundStyle(.secondary)
+        case let .restarting(version):
+            Text("已准备好 \(version)，正在重启应用…")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.green)
+        case let .failed(message, url):
+            VStack(alignment: .leading, spacing: 4) {
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .lineLimit(3)
+                if let url {
+                    Button("前往 GitHub 手动下载") {
+                        appModel.openURL(url)
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10, weight: .medium))
+                }
+            }
         }
     }
 

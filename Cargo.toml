@@ -47,6 +47,7 @@ hkdf = "0.13"
 hmac = "0.13"
 x25519-dalek = "3"
 sha2 = "0.11"
+self-replace = "1.5"
 signal-hook = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -59,6 +60,7 @@ hickory-proto = "0.26"
 if-addrs = "0.16"
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 lto = "fat"

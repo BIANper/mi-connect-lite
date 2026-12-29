@@ -358,6 +358,22 @@ public final class AppModel: ObservableObject {
     @Published public var manualPeerAddress: String {
         didSet { UserDefaults.standard.set(manualPeerAddress, forKey: Keys.manualPeerAddress) }
     }
+    @Published public var autoCheckUpdates: Bool {
+        didSet {
+            UserDefaults.standard.set(autoCheckUpdates, forKey: Keys.autoCheckUpdates)
+            if !autoCheckUpdates, autoDownloadUpdates {
+                autoDownloadUpdates = false
+            }
+        }
+    }
+    @Published public var autoDownloadUpdates: Bool {
+        didSet {
+            UserDefaults.standard.set(autoDownloadUpdates, forKey: Keys.autoDownloadUpdates)
+            if autoDownloadUpdates, !autoCheckUpdates {
+                autoCheckUpdates = true
+            }
+        }
+    }
 
     @Published public private(set) var accountStatus: AccountStatus?
     @Published public private(set) var serviceStatus: ServiceStatus?
@@ -415,11 +431,13 @@ public final class AppModel: ObservableObject {
     private var service: ManagedNativeService?
     private let bleScanner = BlePeerScanner()
     private var pollTask: Task<Void, Never>?
+    private var updatePollTask: Task<Void, Never>?
+    private var isApplyingUpdate = false
     private lazy var nextUpdateCheck: Date = {
         let lastCheck = UserDefaults.standard.object(forKey: Keys.lastUpdateCheck) as? Date
         return lastCheck?.addingTimeInterval(Self.updateCheckInterval) ?? .distantPast
     }()
-    private static let updateCheckInterval: TimeInterval = 7 * 24 * 60 * 60
+    private static let updateCheckInterval: TimeInterval = 24 * 60 * 60
     private var qrTask: Task<Void, Never>?
     private var qrCountdownTask: Task<Void, Never>?
     private var lastObservedEventSeq: UInt64 = .max
@@ -455,6 +473,8 @@ public final class AppModel: ObservableObject {
         static let notificationPrefs = "mcl.notificationPrefs"
         static let lastUpdateCheck = "mcl.lastUpdateCheck"
         static let lastNotifiedRelease = "mcl.lastNotifiedRelease"
+        static let autoCheckUpdates = "mcl.autoCheckUpdates"
+        static let autoDownloadUpdates = "mcl.autoDownloadUpdates"
         static let pinnedPeerAddress = "mcl.pinnedPeerAddress"
         static let manualPeerAddress = "mcl.manualPeerAddress"
         static let rememberedPeers = RememberedPeerStore.defaultKey
@@ -530,6 +550,10 @@ public final class AppModel: ObservableObject {
         self.notificationsEnabled = initialPrefs.style != .off
         self.pinnedPeerAddress = defaults.string(forKey: Keys.pinnedPeerAddress)
         self.manualPeerAddress = defaults.string(forKey: Keys.manualPeerAddress) ?? ""
+        let storedAutoCheck = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
+        let storedAutoDownload = defaults.object(forKey: Keys.autoDownloadUpdates) as? Bool ?? true
+        self.autoCheckUpdates = storedAutoCheck
+        self.autoDownloadUpdates = storedAutoCheck && storedAutoDownload
 
         // Persisted peers are only probe candidates. Showing them before this
         // launch has discovered or reached them makes offline devices and old
@@ -617,6 +641,7 @@ public final class AppModel: ObservableObject {
             self?.respondFileOffer(offerId: offerId, accept: accept)
         }
         NotificationHelper.requestPermissionIfBundled()
+        RustCore.cleanupStaleUpdates(currentVersion: appVersion)
         checkForUpdatesIfDue()
         bleScanner.onBecameReady = { [weak self] in
             Task { @MainActor [weak self] in
@@ -1606,34 +1631,147 @@ public final class AppModel: ObservableObject {
         checkForUpdates(automatically: false)
     }
 
+    public func downloadAndInstallUpdate() {
+        guard !updateState.isBusy else { return }
+        let release: RustCore.ReleaseInfoPayload?
+        if case let .updateAvailable(info) = updateState {
+            release = info
+        } else {
+            release = nil
+        }
+        do {
+            let snapshot = try RustCore.startUpdateDownload(release: release, autoApply: true)
+            updateState = UpdateChecker.mapSnapshot(snapshot, currentVersion: appVersion)
+            startUpdatePolling(automatically: false)
+        } catch {
+            updateState = .failed(
+                message: error.localizedDescription,
+                releaseURL: release.flatMap { URL(string: $0.htmlUrl) } ?? AppMetadata.githubReleasesURL
+            )
+        }
+    }
+
+    public func cancelUpdateDownload() {
+        updatePollTask?.cancel()
+        updatePollTask = nil
+        if let snapshot = try? RustCore.cancelUpdateDownload() {
+            updateState = UpdateChecker.mapSnapshot(snapshot, currentVersion: appVersion)
+        } else {
+            updateState = .idle
+        }
+    }
+
+    public func applyStagedUpdate() {
+        guard !isApplyingUpdate else { return }
+        isApplyingUpdate = true
+        if case let .readyToInstall(version, _, _) = updateState {
+            updateState = .applying(version: version)
+        }
+        let currentVersion = appVersion
+        Task { [weak self] in
+            let outcomeResult: Result<RustCore.UpdateApplyOutcome, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try RustCore.applyStagedUpdate() }
+            }.value
+            guard let self else { return }
+            switch outcomeResult {
+            case let .success(outcome):
+                self.updateState = .restarting(version: outcome.version)
+                if outcome.shouldExit {
+                    self.shutdown()
+                    NSApp.terminate(nil)
+                }
+            case let .failure(error):
+                self.isApplyingUpdate = false
+                if let snapshot = try? RustCore.pollUpdateState() {
+                    self.updateState = UpdateChecker.mapSnapshot(snapshot, currentVersion: currentVersion)
+                } else {
+                    self.updateState = .failed(
+                        message: error.localizedDescription,
+                        releaseURL: AppMetadata.githubReleasesURL
+                    )
+                }
+            }
+        }
+    }
+
     private func checkForUpdatesIfDue() {
-        guard Bundle.main.bundleURL.pathExtension == "app", Date() >= nextUpdateCheck else { return }
+        guard autoCheckUpdates,
+              Bundle.main.bundleURL.pathExtension == "app",
+              Date() >= nextUpdateCheck
+        else { return }
         checkForUpdates(automatically: true)
     }
 
     private func checkForUpdates(automatically: Bool) {
-        guard updateState != .checking else { return }
+        guard !updateState.isBusy else { return }
         let now = Date()
         UserDefaults.standard.set(now, forKey: Keys.lastUpdateCheck)
         nextUpdateCheck = now.addingTimeInterval(Self.updateCheckInterval)
         let version = appVersion
-        updateState = .checking
-        Task { [weak self] in
-            let result = await UpdateChecker.checkLatestRelease(currentVersion: version)
-            guard let self else { return }
-            self.updateState = result
-            if automatically, self.notificationStyle != .off,
-               case let .updateAvailable(latest, _, _) = result,
-               UserDefaults.standard.string(forKey: Keys.lastNotifiedRelease) != latest
+        let autoDownload = automatically && autoDownloadUpdates
+        do {
+            let snapshot = try RustCore.startUpdateCheck(
+                currentVersion: version,
+                autoDownload: autoDownload
+            )
+            updateState = UpdateChecker.mapSnapshot(snapshot, currentVersion: version)
+            startUpdatePolling(automatically: automatically)
+        } catch {
+            updateState = .failed(message: error.localizedDescription, releaseURL: nil)
+        }
+    }
+
+    private func startUpdatePolling(automatically: Bool) {
+        updatePollTask?.cancel()
+        let version = appVersion
+        updatePollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(180))
+                if Task.isCancelled { return }
+                guard let self else { return }
+                guard let snapshot = try? RustCore.pollUpdateState() else { continue }
+                let mapped = UpdateChecker.mapSnapshot(snapshot, currentVersion: version)
+                if self.updateState != mapped {
+                    self.updateState = mapped
+                    self.handleUpdateStateTransition(mapped, automatically: automatically)
+                }
+                if !mapped.isBusy {
+                    return
+                }
+            }
+        }
+    }
+
+    private func handleUpdateStateTransition(_ state: UpdateCheckState, automatically: Bool) {
+        switch state {
+        case let .readyToInstall(latest, _, autoApply):
+            if autoApply {
+                applyStagedUpdate()
+            } else if notificationStyle != .off,
+                      UserDefaults.standard.string(forKey: Keys.lastNotifiedRelease) != "ready:\(latest)"
             {
-                UserDefaults.standard.set(latest, forKey: Keys.lastNotifiedRelease)
-                self.dispatchGeneralNotification(
+                UserDefaults.standard.set("ready:\(latest)", forKey: Keys.lastNotifiedRelease)
+                dispatchGeneralNotification(
+                    title: "MiConnectLite \(latest) 已下载就绪",
+                    body: "新版本已通过 SHA-256 与签名校验，前往设置即可一键重启更新。",
+                    symbol: "arrow.down.app.fill",
+                    accent: .green
+                )
+            }
+        case let .updateAvailable(release):
+            if automatically, notificationStyle != .off,
+               UserDefaults.standard.string(forKey: Keys.lastNotifiedRelease) != release.tag
+            {
+                UserDefaults.standard.set(release.tag, forKey: Keys.lastNotifiedRelease)
+                dispatchGeneralNotification(
                     title: "MiConnectLite 有新版本",
-                    body: "版本 \(latest) 已发布，可前往设置下载。",
+                    body: "版本 \(release.tag) 已发布，可前往设置下载并更新。",
                     symbol: "arrow.down.app.fill",
                     accent: .accent
                 )
             }
+        default:
+            break
         }
     }
 
