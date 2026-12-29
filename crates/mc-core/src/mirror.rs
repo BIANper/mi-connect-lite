@@ -208,6 +208,189 @@ pub fn normalize_app_viewport(width: u32, height: u32, density: u32) -> AppViewp
     }
 }
 
+/// Which edge or corner the user is dragging while interactively resizing a mirror window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeEdge {
+    /// Left border.
+    Left,
+    /// Right border.
+    Right,
+    /// Top border.
+    Top,
+    /// Bottom border.
+    Bottom,
+    /// Top-left corner.
+    TopLeft,
+    /// Top-right corner.
+    TopRight,
+    /// Bottom-left corner.
+    BottomLeft,
+    /// Bottom-right corner.
+    BottomRight,
+}
+
+/// Geometry parameters for [`aspect_locked_outer_rect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AspectLockBounds {
+    /// Phone video width in pixels.
+    pub phone_w: u32,
+    /// Phone video height in pixels.
+    pub phone_h: u32,
+    /// Total horizontal non-canvas chrome in physical pixels (OS frame + side rail).
+    pub chrome_w: i32,
+    /// Total vertical non-canvas chrome in physical pixels (OS frame + bottom dock + banners).
+    pub chrome_h: i32,
+    /// Minimum canvas width in physical pixels.
+    pub min_canvas_w: i32,
+    /// Minimum canvas height in physical pixels.
+    pub min_canvas_h: i32,
+    /// Optional monitor usable work area `[left, top, right, bottom]` in physical pixels.
+    pub work_area: Option<[i32; 4]>,
+}
+
+/// Locks a proposed outer window rectangle `[left, top, right, bottom]` (in physical pixels)
+/// to the phone's video aspect ratio so the mirror window hugs the picture with no black bars.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn aspect_locked_outer_rect(
+    proposed: [i32; 4],
+    edge: ResizeEdge,
+    bounds: AspectLockBounds,
+) -> [i32; 4] {
+    let AspectLockBounds {
+        phone_w,
+        phone_h,
+        chrome_w,
+        chrome_h,
+        min_canvas_w,
+        min_canvas_h,
+        work_area,
+    } = bounds;
+    if phone_w == 0 || phone_h == 0 {
+        return proposed;
+    }
+    let aspect = (f64::from(phone_w) / f64::from(phone_h)).clamp(0.25, 4.0);
+    let chrome_w = chrome_w.max(0);
+    let chrome_h = chrome_h.max(0);
+
+    // Derive proportional minimum canvas edges so neither axis is clamped independently.
+    let min_width = f64::from(min_canvas_w.max(1));
+    let min_height = f64::from(min_canvas_h.max(1));
+    let eff_min_height = min_height.max(min_width / aspect);
+    let eff_min_width = eff_min_height * aspect;
+
+    let (max_width, max_height) = if let Some([work_left, work_top, work_right, work_bottom]) =
+        work_area
+    {
+        let avail_width = f64::from((work_right - work_left - chrome_w).max(1)).max(eff_min_width);
+        let avail_height =
+            f64::from((work_bottom - work_top - chrome_h).max(1)).max(eff_min_height);
+        (avail_width, avail_height)
+    } else {
+        (f64::INFINITY, f64::INFINITY)
+    };
+
+    let [left, top, right, bottom] = proposed;
+    let canvas_width = f64::from((right - left - chrome_w).max(1));
+    let canvas_height = f64::from((bottom - top - chrome_h).max(1));
+
+    let (mut target_width, mut target_height) = match edge {
+        ResizeEdge::Left | ResizeEdge::Right => {
+            let width = canvas_width.clamp(eff_min_width, max_width);
+            (width, width / aspect)
+        }
+        ResizeEdge::Top | ResizeEdge::Bottom => {
+            let height = canvas_height.clamp(eff_min_height, max_height);
+            (height * aspect, height)
+        }
+        ResizeEdge::TopLeft
+        | ResizeEdge::TopRight
+        | ResizeEdge::BottomLeft
+        | ResizeEdge::BottomRight => {
+            let height = f64::midpoint(canvas_width / aspect, canvas_height)
+                .clamp(eff_min_height, max_height);
+            (height * aspect, height)
+        }
+    };
+
+    if target_width > max_width {
+        target_width = max_width;
+        target_height = target_width / aspect;
+    }
+    if target_height > max_height {
+        target_height = max_height;
+        target_width = target_height * aspect;
+    }
+    if target_width < eff_min_width {
+        target_width = eff_min_width;
+        target_height = target_width / aspect;
+    }
+    if target_height < eff_min_height {
+        target_height = eff_min_height;
+        target_width = target_height * aspect;
+    }
+
+    let final_width = (target_width.round() as i32)
+        .max(1)
+        .saturating_add(chrome_w);
+    let final_height = (target_height.round() as i32)
+        .max(1)
+        .saturating_add(chrome_h);
+
+    let (out_left, out_right) = match edge {
+        ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => {
+            (right - final_width, right)
+        }
+        ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight => {
+            (left, left + final_width)
+        }
+        ResizeEdge::Top | ResizeEdge::Bottom => {
+            let mid = left + (right - left) / 2;
+            let aligned_left = mid - final_width / 2;
+            (aligned_left, aligned_left + final_width)
+        }
+    };
+    let (out_top, out_bottom) = match edge {
+        ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight => {
+            (bottom - final_height, bottom)
+        }
+        ResizeEdge::Bottom
+        | ResizeEdge::BottomLeft
+        | ResizeEdge::BottomRight
+        | ResizeEdge::Left
+        | ResizeEdge::Right => (top, top + final_height),
+    };
+
+    clamp_rect_to_work_area([out_left, out_top, out_right, out_bottom], work_area)
+}
+
+fn clamp_rect_to_work_area(mut rect: [i32; 4], work_area: Option<[i32; 4]>) -> [i32; 4] {
+    let Some([work_left, work_top, work_right, work_bottom]) = work_area else {
+        return rect;
+    };
+    if rect[2] > work_right {
+        let shift = rect[2] - work_right;
+        rect[0] -= shift;
+        rect[2] -= shift;
+    }
+    if rect[0] < work_left {
+        let shift = work_left - rect[0];
+        rect[0] += shift;
+        rect[2] += shift;
+    }
+    if rect[3] > work_bottom {
+        let shift = rect[3] - work_bottom;
+        rect[1] -= shift;
+        rect[3] -= shift;
+    }
+    if rect[1] < work_top {
+        let shift = work_top - rect[1];
+        rect[1] += shift;
+        rect[3] += shift;
+    }
+    rect
+}
+
 fn align_16_edge(value: f64, max_edge: u32) -> u32 {
     if !value.is_finite() || value <= 0.0 {
         return APP_WINDOW_MIN_EDGE;
@@ -352,5 +535,64 @@ mod tests {
             (native.width, native.height, native.density),
             (2144, 1440, 0)
         );
+    }
+
+    #[test]
+    fn aspect_locked_outer_rect_keeps_zero_black_bars_across_edges_and_orientations() {
+        let chrome_w = 64; // 16px frame + 48px rail
+        let chrome_h = 84; // 38px frame + 46px dock
+        let work = Some([0, 0, 1920, 1040]);
+
+        let portrait_bounds = AspectLockBounds {
+            phone_w: 1200,
+            phone_h: 2668,
+            chrome_w,
+            chrome_h,
+            min_canvas_w: 220,
+            min_canvas_h: 220,
+            work_area: work,
+        };
+        let landscape_bounds = AspectLockBounds {
+            phone_w: 2668,
+            phone_h: 1200,
+            ..portrait_bounds
+        };
+
+        // Dragging right edge wider on a portrait phone grows height proportionally and anchors left/top.
+        let portrait =
+            aspect_locked_outer_rect([100, 50, 564, 700], ResizeEdge::Right, portrait_bounds);
+        assert_eq!(portrait[0], 100);
+        assert_eq!(portrait[1], 50);
+        let cw = f64::from(portrait[2] - portrait[0] - chrome_w);
+        let ch = f64::from(portrait[3] - portrait[1] - chrome_h);
+        assert!((cw / ch - 1200.0 / 2668.0).abs() < 0.004);
+
+        // Dragging left edge on a landscape phone anchors the right edge and respects aspect ratio.
+        let landscape =
+            aspect_locked_outer_rect([200, 100, 1200, 900], ResizeEdge::Left, landscape_bounds);
+        assert_eq!(landscape[2], 1200);
+        assert_eq!(landscape[1], 100);
+        let lcw = f64::from(landscape[2] - landscape[0] - chrome_w);
+        let lch = f64::from(landscape[3] - landscape[1] - chrome_h);
+        assert!((lcw / lch - 2668.0 / 1200.0).abs() < 0.004);
+
+        // Dragging top edge anchors the bottom edge and centers horizontally.
+        let top_drag =
+            aspect_locked_outer_rect([400, 120, 900, 920], ResizeEdge::Top, portrait_bounds);
+        assert_eq!(top_drag[3], 920);
+        let tcw = f64::from(top_drag[2] - top_drag[0] - chrome_w);
+        let tch = f64::from(top_drag[3] - top_drag[1] - chrome_h);
+        assert!((tcw / tch - 1200.0 / 2668.0).abs() < 0.004);
+
+        // Dragging a corner smaller than the minimum clamps proportionally without black bars.
+        let tiny = aspect_locked_outer_rect(
+            [100, 100, 150, 150],
+            ResizeEdge::BottomRight,
+            landscape_bounds,
+        );
+        let tiny_width = f64::from(tiny[2] - tiny[0] - chrome_w);
+        let tiny_height = f64::from(tiny[3] - tiny[1] - chrome_h);
+        assert!(tiny_height >= 219.0);
+        assert!((tiny_width / tiny_height - 2668.0 / 1200.0).abs() < 0.006);
     }
 }

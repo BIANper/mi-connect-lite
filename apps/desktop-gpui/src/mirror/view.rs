@@ -101,17 +101,19 @@ fn fitted_mirror_content_size(
     restore: Option<(f32, f32)>,
 ) -> (f32, f32) {
     let margin = 12.0;
-    let max_w = (visible_w - 2.0 * margin).max(320.0);
-    let max_h = (visible_h - 2.0 * margin).max(540.0);
+    let max_w = (visible_w - 2.0 * margin).max(240.0);
+    let max_h = (visible_h - 2.0 * margin).max(280.0);
+    let phone_ratio = phone_w as f32 / phone_h.max(1) as f32;
+    let aspect = phone_ratio.clamp(0.25, 4.0);
     if let Some((w, h)) = restore {
         let scale = (max_w / w).min(max_h / h).min(1.0);
         return ((w * scale).round(), (h * scale).round());
     }
-    let phone_ratio = phone_w as f32 / phone_h.max(1) as f32;
-    let aspect = phone_ratio.clamp(0.25, 4.0);
-    let max_canvas_w = (visible_w * 0.86 - rail_width).max(320.0 - rail_width);
-    let max_canvas_h = (visible_h - 2.0 * margin - MIRROR_CHROME_H).max(300.0);
-    let mut canvas_h = (current_h - MIRROR_CHROME_H).clamp(300.0, max_canvas_h);
+    let min_canvas_w = (240.0 - rail_width).max(180.0);
+    let min_canvas_h = 220.0_f32.max(min_canvas_w / aspect);
+    let max_canvas_w = (visible_w * 0.86 - rail_width).max(min_canvas_h * aspect);
+    let max_canvas_h = (visible_h - 2.0 * margin - MIRROR_CHROME_H).max(min_canvas_h);
+    let mut canvas_h = (current_h - MIRROR_CHROME_H).clamp(min_canvas_h, max_canvas_h);
     let mut canvas_w = canvas_h * aspect;
     if canvas_w > max_canvas_w {
         let scale = max_canvas_w / canvas_w;
@@ -119,8 +121,8 @@ fn fitted_mirror_content_size(
         canvas_h *= scale;
     }
     (
-        (canvas_w + rail_width).max(320.0).round(),
-        (canvas_h + MIRROR_CHROME_H).max(540.0).round(),
+        (canvas_w + rail_width).round(),
+        (canvas_h + MIRROR_CHROME_H).round(),
     )
 }
 
@@ -548,9 +550,9 @@ impl MirrorView {
         let landscape = self.video.width > self.video.height;
         let first = self.last_auto_landscape.is_none();
         let previous = self.last_auto_landscape.replace(landscape);
-        if first && self.restored {
+        let was_restored = first && self.restored;
+        if was_restored {
             self.restored = false;
-            return;
         }
         if !first && previous == Some(landscape) {
             return;
@@ -560,8 +562,8 @@ impl MirrorView {
             self.portrait_content_size = Some((f32::from(size.width), f32::from(size.height)));
             None
         } else if first {
-            // First portrait frame: fit the opening window to the phone aspect
-            // too, otherwise the default 420-wide window leaves side bars.
+            // First portrait frame (even when restored from settings): snap the
+            // window width tightly to the phone aspect so no black bars appear.
             None
         } else {
             self.portrait_content_size.take()
@@ -583,7 +585,13 @@ impl MirrorView {
                 f32::from(visible.size.height),
                 restore,
             );
-            crate::tray::fit_own_window_content(window, content_w, content_h, true);
+            if was_restored
+                && (f32::from(current.width) - content_w).abs() <= 1.5
+                && (f32::from(current.height) - content_h).abs() <= 1.5
+            {
+                return;
+            }
+            crate::tray::fit_own_window_content(window, content_w, content_h, !was_restored);
         });
     }
 
@@ -601,8 +609,8 @@ impl MirrorView {
         cx.observe_window_bounds(window, |view, w, _| {
             if !w.is_fullscreen() && !w.is_maximized() {
                 let b = w.bounds();
-                if b.size.width >= px(320.)
-                    && b.size.height >= px(540.)
+                if b.size.width >= px(240.)
+                    && b.size.height >= px(240.)
                     && b.origin.x > px(-30000.)
                     && b.origin.y > px(-30000.)
                 {
@@ -1739,7 +1747,7 @@ impl MirrorView {
         if !already_fits && !window.is_maximized() && can_grow {
             self.rail_resize_from = Some(viewport.width);
             let delta = if self.rail_hidden { -rail } else { rail };
-            if viewport.width + delta >= px(320.) {
+            if viewport.width + delta >= px(240.) {
                 viewport.width += delta;
                 if self.rail_hidden
                     || !crate::tray::fit_own_window_content(
@@ -2175,7 +2183,7 @@ impl Render for MirrorView {
         let pending = self.rail_resize_from.is_some();
         let show_rail = !self.config.is_app_window && !self.rail_hidden && !pending;
         let limit_width = self.rail_hidden && (pending || _window.is_maximized());
-        let fixed = _window.is_maximized() || width < px(320. + chrome::RAIL);
+        let fixed = _window.is_maximized() || width < px(240. + chrome::RAIL);
         if !_window.is_maximized() {
             self.maybe_fit_phone_orientation(_window, cx);
         }
@@ -2240,6 +2248,9 @@ impl Render for MirrorView {
                 let fit = fit_rect(view_w, view_h, video.width, video.height);
                 fit_cell.set(fit);
                 canvas_cell.set(Some(bounds));
+                let viewport = window.viewport_size();
+                let chrome_w_logical = (f32::from(viewport.width) - view_w).max(0.0);
+                let chrome_h_logical = (f32::from(viewport.height) - view_h).max(0.0);
                 if let Ok(mut geom) = touch_geom.lock() {
                     *geom = super::touch::MirrorTouchGeometry {
                         origin_x: f32::from(bounds.origin.x),
@@ -2247,6 +2258,9 @@ impl Render for MirrorView {
                         fit,
                         video_w: video.width,
                         video_h: video.height,
+                        lock_aspect: !is_app_window,
+                        chrome_w_logical,
+                        chrome_h_logical,
                     };
                 }
                 let logical_w = view_w.max(1.0) as u32;

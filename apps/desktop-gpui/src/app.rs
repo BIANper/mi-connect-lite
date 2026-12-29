@@ -2416,7 +2416,7 @@ impl RootView {
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                window_min_size: Some(gpui::size(px(320.), px(540.))),
+                window_min_size: Some(gpui::size(px(240.), px(286.))),
                 is_resizable: true,
                 show: true,
                 kind: gpui::WindowKind::Normal,

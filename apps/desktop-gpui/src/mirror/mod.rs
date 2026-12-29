@@ -201,7 +201,7 @@ struct MediaPipeline {
     events: Arc<Mutex<Vec<MirrorStateEvent>>>,
     frame: FrameSlot,
     video_size: Arc<Mutex<Size<u32>>>,
-    decoder: Arc<Mutex<Option<decoder::Decoder>>>,
+    decoder: Arc<Mutex<Option<Arc<decoder::Decoder>>>>,
     /// Latest requested decode target. Persisted before the decoder exists so
     /// the first canvas paint's physical-pixel resize is not dropped.
     fit: Arc<Mutex<Size<u32>>>,
@@ -233,9 +233,11 @@ impl MediaPipeline {
             let decoder = Arc::clone(&self.decoder);
             move |au: VideoAccessUnit| {
                 diag::record_au(au.annex_b.len());
-                if let Ok(guard) = decoder.lock()
-                    && let Some(decoder) = guard.as_ref()
-                {
+                // Clone the `Arc<Decoder>` and release the mutex before queuing
+                // so decoder shutdown or resize on the UI thread can never
+                // contend with a full decoder channel.
+                let active = decoder.lock().ok().and_then(|guard| guard.clone());
+                if let Some(decoder) = active {
                     decoder.send(decoder::Command::FeedAt(au, std::time::Instant::now()));
                 }
             }
@@ -263,7 +265,7 @@ impl MediaPipeline {
                         .map(|value| *value)
                         .unwrap_or(size(4096, 4096));
                     let err_events = Arc::clone(&events);
-                    *slot = Some(decoder::Decoder::spawn_external(
+                    *slot = Some(Arc::new(decoder::Decoder::spawn_external(
                         *width,
                         *height,
                         (fit.width, fit.height),
@@ -276,7 +278,7 @@ impl MediaPipeline {
                         }),
                         Arc::clone(&video_surface),
                         Arc::clone(&video_size),
-                    ));
+                    )));
                 }
                 if let Ok(mut slot) = video_size.lock() {
                     match &event {
@@ -317,9 +319,8 @@ impl MediaPipeline {
             if let Ok(mut fit) = fit_box.lock() {
                 *fit = size;
             }
-            if let Ok(guard) = decoder.lock()
-                && let Some(decoder) = guard.as_ref()
-            {
+            let active = decoder.lock().ok().and_then(|guard| guard.clone());
+            if let Some(decoder) = active {
                 decoder.send(decoder::Command::FitWithin(size.width, size.height));
             }
         })
@@ -332,6 +333,7 @@ impl MediaPipeline {
 
     fn stop_decoder_async(&self) {
         if let Some(decoder) = self.decoder.lock().ok().and_then(|mut g| g.take()) {
+            decoder.request_stop();
             std::thread::Builder::new()
                 .name("mcl-mirror-decoder-stop".to_owned())
                 .spawn(move || drop(decoder))

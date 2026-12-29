@@ -154,7 +154,39 @@ impl SingleInstance {
 static PANEL_HANDLE: std::sync::OnceLock<gpui::WindowHandle<app::RootView>> =
     std::sync::OnceLock::new();
 
+/// Disables Windows Console QuickEdit Mode when a console is attached.
+///
+/// Clicking inside a Windows console with QuickEdit enabled pauses every
+/// `stdout`/`stderr` write (`eprintln!`/`println!`) across the whole process
+/// until the user presses Enter or Esc, which can freeze background WFD/mirror
+/// threads and even the tray UI thread.
+fn disable_console_quick_edit() {
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10i32 as u32
+    const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+    const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+    }
+    unsafe {
+        let stdin = GetStdHandle(STD_INPUT_HANDLE);
+        if stdin == 0 || stdin == -1 {
+            return;
+        }
+        let mut mode: u32 = 0;
+        if GetConsoleMode(stdin, &raw mut mode) != 0 {
+            let next = (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
+            if next != mode {
+                let _ = SetConsoleMode(stdin, next);
+            }
+        }
+    }
+}
+
 fn main() {
+    disable_console_quick_edit();
     // Documentation screenshots: park the panel off-screen, stage it, capture,
     // quit. Skips the single-instance check (the resident instance may be
     // running), the tray and the receiver, and never activates the window.

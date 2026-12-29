@@ -327,8 +327,17 @@ impl Decoder {
         }
     }
 
+    /// Signals the decoder worker to stop without blocking for thread join.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.tx.try_send(Command::Stop);
+    }
+
     /// Queues a command; `false` once the decoder has ended.
     pub fn send(&self, command: Command) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
         let is_feed = matches!(&command, Command::Feed(_) | Command::FeedAt(..));
         let droppable_non_keyframe = match &command {
             Command::Feed(au) | Command::FeedAt(au, _) => !au.is_keyframe,
@@ -347,11 +356,29 @@ impl Decoder {
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
             }
         } else {
-            let sent = self.tx.send(command).is_ok();
-            if sent && is_feed {
-                self.latest_feed.fetch_add(1, Ordering::Relaxed);
+            let mut pending = command;
+            let deadline = Instant::now() + Duration::from_millis(250);
+            loop {
+                match self.tx.try_send(pending) {
+                    Ok(()) => {
+                        if is_feed {
+                            self.latest_feed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return true;
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
+                    Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                        if self.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                            if is_feed {
+                                super::diag::record_input_dropped();
+                            }
+                            return !self.stop.load(Ordering::Acquire);
+                        }
+                        pending = returned;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
             }
-            sent
         }
     }
 }
@@ -560,7 +587,9 @@ fn run(context: RunContext) {
             // of >= 2 newer access units is waiting. Zero-copy GPU presentation via
             // DirectComposition takes ~0.07 ms per frame and should never drop frames
             // on short jitter bursts.
-            let backlog = latest_feed.load(Ordering::Relaxed).saturating_sub(feed_index);
+            let backlog = latest_feed
+                .load(Ordering::Relaxed)
+                .saturating_sub(feed_index);
             let cpu_superseded = backlog >= 2
                 && last_emitted.is_some_and(|at| at.elapsed() < Duration::from_millis(8));
             for picture in pictures {

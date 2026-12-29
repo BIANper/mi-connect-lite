@@ -11,17 +11,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mc_core::mirror::{AspectLockBounds, ResizeEdge, aspect_locked_outer_rect};
 use mc_daemon::native_mirror::MirrorInputCommand;
 use mc_mirror::input::{FitRect, PhonePoint, TouchTracker, to_phone_point};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+};
 use windows::Win32::UI::Input::Pointer::{
     GetPointerInfo, POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_INFO,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PT_PEN, PT_TOUCH, SetForegroundWindow, WM_ACTIVATE, WM_CANCELMODE, WM_KILLFOCUS, WM_NCDESTROY,
-    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_TIMER,
+    GetClientRect, GetWindowRect, PT_PEN, PT_TOUCH, SetForegroundWindow, WM_ACTIVATE,
+    WM_CANCELMODE, WM_KILLFOCUS, WM_NCDESTROY, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_SIZING, WM_TIMER, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
 };
 
 use super::MirrorLink;
@@ -67,6 +72,12 @@ pub struct MirrorTouchGeometry {
     pub video_w: u32,
     /// Phone video height in pixels.
     pub video_h: u32,
+    /// Whether interactive window resizing must lock to the video aspect ratio.
+    pub lock_aspect: bool,
+    /// Logical width occupied by non-canvas chrome (e.g. side rail).
+    pub chrome_w_logical: f32,
+    /// Logical height occupied by non-canvas chrome (bottom dock + banners).
+    pub chrome_h_logical: f32,
 }
 
 impl Default for MirrorTouchGeometry {
@@ -82,6 +93,9 @@ impl Default for MirrorTouchGeometry {
             },
             video_w: 0,
             video_h: 0,
+            lock_aspect: false,
+            chrome_w_logical: 0.0,
+            chrome_h_logical: 0.0,
         }
     }
 }
@@ -170,6 +184,73 @@ fn screen_to_phone(
     )
 }
 
+fn resize_edge_from_wmsz(wmsz: u32) -> Option<ResizeEdge> {
+    match wmsz {
+        WMSZ_LEFT => Some(ResizeEdge::Left),
+        WMSZ_RIGHT => Some(ResizeEdge::Right),
+        WMSZ_TOP => Some(ResizeEdge::Top),
+        WMSZ_BOTTOM => Some(ResizeEdge::Bottom),
+        WMSZ_TOPLEFT => Some(ResizeEdge::TopLeft),
+        WMSZ_TOPRIGHT => Some(ResizeEdge::TopRight),
+        WMSZ_BOTTOMLEFT => Some(ResizeEdge::BottomLeft),
+        WMSZ_BOTTOMRIGHT => Some(ResizeEdge::BottomRight),
+        _ => None,
+    }
+}
+
+fn lock_sizing_rect(hwnd: HWND, edge: ResizeEdge, geometry: MirrorTouchGeometry, rect: &mut RECT) {
+    if !geometry.lock_aspect || geometry.video_w == 0 || geometry.video_h == 0 {
+        return;
+    }
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &raw mut outer).is_err() }
+        || unsafe { GetClientRect(hwnd, &raw mut client).is_err() }
+    {
+        return;
+    }
+    let nc_w = ((outer.right - outer.left) - (client.right - client.left)).max(0);
+    let nc_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
+    let scale = dpi_scale(hwnd);
+    let chrome_w = nc_w + (geometry.chrome_w_logical.max(0.0) * scale).round() as i32;
+    let chrome_h = nc_h + (geometry.chrome_h_logical.max(0.0) * scale).round() as i32;
+    let min_canvas = (220.0 * scale).round().max(120.0) as i32;
+
+    let work_area = unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &raw mut info)
+            .as_bool()
+            .then_some([
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right,
+                info.rcWork.bottom,
+            ])
+    };
+
+    let adjusted = aspect_locked_outer_rect(
+        [rect.left, rect.top, rect.right, rect.bottom],
+        edge,
+        AspectLockBounds {
+            phone_w: geometry.video_w,
+            phone_h: geometry.video_h,
+            chrome_w,
+            chrome_h,
+            min_canvas_w: min_canvas,
+            min_canvas_h: min_canvas,
+            work_area,
+        },
+    );
+    rect.left = adjusted[0];
+    rect.top = adjusted[1];
+    rect.right = adjusted[2];
+    rect.bottom = adjusted[3];
+}
+
 fn send_frame(link: &MirrorLink, frame: Option<mc_mirror::wire::ProtoFinger>) {
     if let Some(frame) = frame {
         (link.send)(MirrorInputCommand::TouchFrame(frame));
@@ -197,6 +278,19 @@ unsafe extern "system" fn mirror_touch_subclass(
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(mirror_touch_subclass), SUBCLASS_ID);
                 drop(Box::from_raw(ptr));
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_SIZING => {
+            if let Some(edge) = resize_edge_from_wmsz(wparam.0 as u32)
+                && lparam.0 != 0
+            {
+                let geometry = state.geometry.lock().map(|g| *g).unwrap_or_default();
+                if geometry.lock_aspect && geometry.video_w > 0 && geometry.video_h > 0 {
+                    let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+                    lock_sizing_rect(hwnd, edge, geometry, rect);
+                    return LRESULT(1);
+                }
             }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }

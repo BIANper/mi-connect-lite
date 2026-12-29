@@ -51,11 +51,11 @@ impl MirrorLayout {
         use gpui::{Bounds, point, px, size};
         let left = f32::from(visible.left()) + 8.;
         let top = f32::from(visible.top()) + 8.;
-        let max_w = (f32::from(visible.size.width) - 16.).max(320.);
-        let max_h = (f32::from(visible.size.height) - 52.).max(540.);
+        let max_w = (f32::from(visible.size.width) - 16.).max(240.);
+        let max_h = (f32::from(visible.size.height) - 52.).max(286.);
         let saved = self
             .bounds
-            .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] >= 320. && r[3] >= 540.);
+            .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] >= 240. && r[3] >= 240.);
         let [x, y, w, h] = saved.unwrap_or([
             left + (max_w - 468.) / 2.,
             top + (max_h - 950.) / 2.,
