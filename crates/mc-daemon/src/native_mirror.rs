@@ -790,6 +790,7 @@ fn run_mirror_with_audio(
                                             &refresh,
                                             |ev| match ev {
                                                 WfdEvent::Video(au) => {
+                                                    reconnect_attempt = 0;
                                                     let codec_name = match au.codec {
                                                         mc_mirror::ts_demux::VideoCodec::H264 => {
                                                             "h264"
@@ -832,7 +833,6 @@ fn run_mirror_with_audio(
                                                     transport,
                                                     presentation_url,
                                                 } => {
-                                                    reconnect_attempt = 0;
                                                     eprintln!(
                                                         "<- WFD RTSP Playing via {transport:?} ({presentation_url})"
                                                     );

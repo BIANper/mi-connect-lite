@@ -1210,7 +1210,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private let audioPlayer = MirrorAudioPlayer()
     private let titleLabel = NSTextField(labelWithString: "")
     private let statusIconView = NSImageView()
-    private let statusLabel = NSTextField(labelWithString: "正在连接秒享桌面…")
+    internal let statusLabel = NSTextField(labelWithString: "正在连接秒享桌面…")
     private let trustActionButton = NSButton()
     internal var statusPill = NSView()
     private let trustButton = MirrorDockButton()
@@ -1370,6 +1370,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
     private var lastViewport: (UInt32, UInt32, UInt32)?
 
     public func windowDidResize(_ notification: Notification) {
+        updateStatusPreferredWidth()
         guard window?.inLiveResize == true,
               ProcessInfo.processInfo.systemUptime - lastResizeTime >= 0.18 else { return }
         resizeApplication(notification)
@@ -1377,6 +1378,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
     public func windowDidEndLiveResize(_ notification: Notification) {
         liveResizePreferWidth = nil
+        updateStatusPreferredWidth()
         resizeApplication(notification)
     }
 
@@ -1999,7 +2001,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
-    private func updateStatus(
+    internal func updateStatus(
         _ text: String,
         hidden: Bool,
         showTrustAction: Bool = false,
@@ -2031,6 +2033,25 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             }
         }
         statusPill.isHidden = hidden
+        if !hidden {
+            updateStatusPreferredWidth()
+        }
+    }
+
+    private func updateStatusPreferredWidth() {
+        let availableCanvasWidth = canvasView.bounds.width > 0
+            ? canvasView.bounds.width
+            : (window?.contentLayoutRect.width ?? 360)
+        // Keep the status pill well inside the mirror canvas while ensuring long
+        // error messages have generous readable width instead of collapsing.
+        let maxPillWidth = max(180, min(availableCanvasWidth - 32, 440))
+        let horizontalChrome: CGFloat = 28 + (statusIconView.isHidden ? 0 : 24)
+        let maxLabelWidth = max(120, maxPillWidth - horizontalChrome)
+        if abs(statusLabel.preferredMaxLayoutWidth - maxLabelWidth) > 0.5 {
+            statusLabel.preferredMaxLayoutWidth = maxLabelWidth
+        }
+        statusLabel.invalidateIntrinsicContentSize()
+        statusPill.needsLayout = true
     }
 
     private func syncConnectionPromptModel(
@@ -2154,20 +2175,22 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
         statusLabel.textColor = .white
-        statusLabel.alignment = .center
-        statusLabel.lineBreakMode = .byCharWrapping
-        statusLabel.maximumNumberOfLines = 2
+        statusLabel.alignment = .natural
+        statusLabel.lineBreakMode = .byWordWrapping
+        statusLabel.maximumNumberOfLines = 4
         statusLabel.usesSingleLineMode = false
         statusLabel.cell?.wraps = true
         statusLabel.cell?.truncatesLastVisibleLine = true
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let topRow = NSStackView(views: [statusIconView, statusLabel])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
         topRow.spacing = 7
-        topRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        topRow.setContentHuggingPriority(.required, for: .horizontal)
+        topRow.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         topRow.translatesAutoresizingMaskIntoConstraints = false
 
         trustActionButton.bezelStyle = .rounded
@@ -2184,14 +2207,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         trustActionButton.target = self
         trustActionButton.action = #selector(triggerTrustAction)
         trustActionButton.isHidden = true
-        trustActionButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        trustActionButton.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         trustActionButton.translatesAutoresizingMaskIntoConstraints = false
 
         let statusStack = NSStackView(views: [topRow, trustActionButton])
         statusStack.orientation = .vertical
         statusStack.alignment = .centerX
         statusStack.spacing = 8
-        statusStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusStack.setContentHuggingPriority(.required, for: .horizontal)
+        statusStack.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         statusStack.translatesAutoresizingMaskIntoConstraints = false
 
         statusPill = makeGlassContainer(
@@ -2199,7 +2223,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
             cornerRadius: 18,
             tint: NSColor.black.withAlphaComponent(0.35)
         )
-        statusPill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusPill.setContentHuggingPriority(.required, for: .horizontal)
+        statusPill.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         statusPill.translatesAutoresizingMaskIntoConstraints = false
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
@@ -2244,7 +2269,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
 
             statusPill.centerXAnchor.constraint(equalTo: canvasView.centerXAnchor),
             statusPill.centerYAnchor.constraint(equalTo: canvasView.centerYAnchor),
-            statusPill.widthAnchor.constraint(lessThanOrEqualTo: canvasView.widthAnchor, constant: -36),
+            statusPill.leadingAnchor.constraint(greaterThanOrEqualTo: canvasView.leadingAnchor, constant: 16),
+            statusPill.trailingAnchor.constraint(lessThanOrEqualTo: canvasView.trailingAnchor, constant: -16),
+            statusPill.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
 
             statusStack.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 10),
             statusStack.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -10),
@@ -2253,6 +2280,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate 
         ])
 
         window.contentView = contentHost
+        updateStatusPreferredWidth()
     }
 
     private func configureTrustButton() {

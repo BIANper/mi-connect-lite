@@ -1131,3 +1131,40 @@ func mirrorDirectTouchRecognizerConfiguresDirectInputNonExclusively() {
     #expect(!recognizer.hasActiveTouches)
     #expect(recognizer.location(in: nil) == .zero)
 }
+
+@MainActor
+@Test
+func mirrorStatusPillExpandsForErrorMessagesWithoutOverflowingCanvas() throws {
+    let controller = MirrorWindowController(peerLabel: "Xiaomi 16", onClose: {})
+    let window = try #require(controller.window)
+    window.setContentSize(NSSize(width: 390, height: 840))
+    window.layoutIfNeeded()
+
+    // Simulate transitioning from streaming (empty hidden pill) to a long disconnect error.
+    controller.updateStatus("", hidden: true)
+    window.layoutIfNeeded()
+    controller.updateStatus(
+        "连接结束: 视频流中断: 手机端结束了视频流 (TEARDOWN)",
+        hidden: false,
+        symbol: "xmark.circle"
+    )
+    window.layoutIfNeeded()
+
+    #expect(!controller.statusPill.isHidden)
+    #expect(controller.statusLabel.frame.width >= 160)
+    #expect(controller.statusPill.frame.width >= 200)
+    #expect(controller.statusPill.frame.width <= 390 - 28)
+
+    // In a wide landscape window, cap width nicely rather than spanning the full width.
+    window.setContentSize(NSSize(width: 1080, height: 520))
+    window.layoutIfNeeded()
+    controller.updateStatus(
+        "连接结束: 视频流中断: 手机端结束了视频流 (TEARDOWN)",
+        hidden: false,
+        symbol: "xmark.circle"
+    )
+    window.layoutIfNeeded()
+
+    #expect(controller.statusLabel.frame.width >= 220)
+    #expect(controller.statusPill.frame.width <= 442)
+}

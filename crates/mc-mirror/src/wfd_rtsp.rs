@@ -35,9 +35,15 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// `wfd_idr_request` nudge to break `MiPlay` `TCPSession::mDropFrame` deadlocks
 /// (where the phone drops all P-frames waiting for an IDR after backpressure).
 const VIDEO_STALL_IDR_INTERVAL: Duration = Duration::from_secs(4);
-/// Maximum silent video gap (after repeated IDR nudges) before treating the
-/// stream as wedged and returning recoverable [`WfdError::Timeout`] to reconnect.
-const VIDEO_STALL_RECONNECT_TIMEOUT: Duration = Duration::from_secs(14);
+/// Maximum `wfd_idr_request` nudges sent per silent video episode. Static
+/// screens (such as a paused full-screen landscape video where Android hides
+/// the status bar and produces zero frames) must not keep spamming IDR requests
+/// or tear down a healthy RTSP session.
+const VIDEO_STALL_MAX_IDR_NUDGES: u8 = 2;
+/// Maximum time an RTSP control request (`M16` keepalive or `wfd_idr_request`)
+/// may go completely unanswered (with zero media packets) before treating the
+/// RTSP connection as dead and returning recoverable [`WfdError::Timeout`].
+const RTSP_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Maximum RTSP header bytes buffered before treating a non-`$` stream as desynced.
 const MAX_RTSP_HEADER_BYTES: usize = 64 * 1024;
 
@@ -429,6 +435,22 @@ fn idr_retry_delay(retry_count: u32) -> Duration {
     }
 }
 
+fn should_send_stall_idr(
+    silent_for: Duration,
+    nudges_sent: u8,
+    last_nudge: Option<Instant>,
+    now: Instant,
+) -> bool {
+    nudges_sent < VIDEO_STALL_MAX_IDR_NUDGES
+        && silent_for >= VIDEO_STALL_IDR_INTERVAL
+        && last_nudge.is_none_or(|at| now.saturating_duration_since(at) >= VIDEO_STALL_IDR_INTERVAL)
+}
+
+fn should_timeout_unanswered_rtsp(unanswered_since: Option<Instant>, now: Instant) -> bool {
+    unanswered_since
+        .is_some_and(|since| now.saturating_duration_since(since) >= RTSP_CONTROL_RESPONSE_TIMEOUT)
+}
+
 fn compute_dlsr(elapsed: Duration) -> u32 {
     let units = (elapsed.as_nanos().saturating_mul(65_536)) / 1_000_000_000;
     u32::try_from(units.min(u128::from(u32::MAX))).unwrap_or(u32::MAX)
@@ -507,6 +529,8 @@ pub fn run_wfd_client_with_refresh(
     let mut last_m16_sent = Instant::now();
     let mut last_video_at = Instant::now();
     let mut last_stall_idr_at: Option<Instant> = None;
+    let mut stall_idr_nudges: u8 = 0;
+    let mut unanswered_rtsp_since: Option<Instant> = None;
     let mut last_stats_log = Instant::now();
     let mut nacks_sent = 0_u64;
     let mut idrs_sent = 0_u64;
@@ -548,45 +572,62 @@ pub fn run_wfd_client_with_refresh(
                 }
                 last_idr_request = Some(now);
                 idrs_sent += 1;
-                if let Err(err) =
-                    send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess)
-                    && !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                match send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess)
                 {
-                    return Err(err.into());
+                    Ok(()) => {
+                        unanswered_rtsp_since.get_or_insert(now);
+                    }
+                    Err(err)
+                        if !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        return Err(err.into());
+                    }
+                    Err(_) => {}
                 }
             }
             if now.saturating_duration_since(last_m16_sent) >= M16_KEEPALIVE_INTERVAL {
                 last_m16_sent = now;
-                if let Err(err) = send_m16_keepalive(&mut tcp, take_cseq(&mut next_cseq), sess)
-                    && !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                {
-                    return Err(err.into());
+                match send_m16_keepalive(&mut tcp, take_cseq(&mut next_cseq), sess) {
+                    Ok(()) => {
+                        unanswered_rtsp_since.get_or_insert(now);
+                    }
+                    Err(err)
+                        if !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        return Err(err.into());
+                    }
+                    Err(_) => {}
                 }
             }
-            let silent_for = now.saturating_duration_since(last_video_at);
-            if silent_for >= VIDEO_STALL_RECONNECT_TIMEOUT {
-                eprintln!(
-                    "<- WFD video stalled for {}s without recovery, reconnecting",
-                    silent_for.as_secs()
-                );
+            if should_timeout_unanswered_rtsp(unanswered_rtsp_since, now) {
+                let waited = unanswered_rtsp_since
+                    .map_or(0, |since| now.saturating_duration_since(since).as_secs());
+                eprintln!("<- WFD RTSP control unresponsive for {waited}s, reconnecting");
                 return Err(WfdError::Timeout);
             }
-            if silent_for >= VIDEO_STALL_IDR_INTERVAL
-                && last_stall_idr_at
-                    .is_none_or(|at| now.saturating_duration_since(at) >= VIDEO_STALL_IDR_INTERVAL)
-            {
+            let silent_for = now.saturating_duration_since(last_video_at);
+            if should_send_stall_idr(silent_for, stall_idr_nudges, last_stall_idr_at, now) {
                 last_stall_idr_at = Some(now);
+                stall_idr_nudges = stall_idr_nudges.saturating_add(1);
                 last_idr_request = Some(now);
                 idrs_sent += 1;
                 eprintln!(
-                    "<- WFD video stalled for {}s, requesting IDR",
-                    silent_for.as_secs()
+                    "<- WFD video stalled for {}s, requesting IDR ({}/{})",
+                    silent_for.as_secs(),
+                    stall_idr_nudges,
+                    VIDEO_STALL_MAX_IDR_NUDGES
                 );
-                if let Err(err) =
-                    send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess)
-                    && !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                match send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess)
                 {
-                    return Err(err.into());
+                    Ok(()) => {
+                        unanswered_rtsp_since.get_or_insert(now);
+                    }
+                    Err(err)
+                        if !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        return Err(err.into());
+                    }
+                    Err(_) => {}
                 }
             }
             if matches!(active_transport, RtpTransport::UdpUnicast { .. })
@@ -722,6 +763,7 @@ pub fn run_wfd_client_with_refresh(
                         );
                     }
                     if channel == 0 {
+                        unanswered_rtsp_since = None;
                         tcp_media_packets = tcp_media_packets.saturating_add(1);
                         if config.emit_raw_ts {
                             let ts = parse_rtp_packet(&payload)
@@ -739,6 +781,7 @@ pub fn run_wfd_client_with_refresh(
                         if emitted.saw_video {
                             last_video_at = Instant::now();
                             last_stall_idr_at = None;
+                            stall_idr_nudges = 0;
                         }
                         if emitted.saw_keyframe {
                             awaiting_keyframe = false;
@@ -752,6 +795,7 @@ pub fn run_wfd_client_with_refresh(
                     body,
                     ..
                 }) => {
+                    unanswered_rtsp_since = None;
                     if method == "OPTIONS" {
                         eprintln!("<- WFD server OPTIONS headers={headers:?}");
                     } else if method == "SET_PARAMETER" {
@@ -819,6 +863,7 @@ pub fn run_wfd_client_with_refresh(
                     headers,
                     ..
                 }) => {
+                    unanswered_rtsp_since = None;
                     // Keyframe requests are advisory and do not participate in the handshake.
                     let Some(method) = pending_method.take() else {
                         continue;
@@ -916,6 +961,8 @@ pub fn run_wfd_client_with_refresh(
                         last_rr_sent = play_now;
                         last_video_at = play_now;
                         last_stall_idr_at = None;
+                        stall_idr_nudges = 0;
+                        unanswered_rtsp_since = None;
                         on_event(WfdEvent::Playing {
                             transport: active_transport,
                             presentation_url: presentation_url.clone(),
@@ -966,9 +1013,11 @@ pub fn run_wfd_client_with_refresh(
                     &mut first_audio_logged,
                     &mut on_event,
                 );
+                unanswered_rtsp_since = None;
                 if emitted.saw_video {
                     last_video_at = Instant::now();
                     last_stall_idr_at = None;
+                    stall_idr_nudges = 0;
                 }
                 if emitted.saw_keyframe {
                     awaiting_keyframe = false;
@@ -2168,5 +2217,57 @@ mod tests {
             .expect_err("non-$ binary garbage must not wedge RtspReader");
         assert!(matches!(err, WfdError::Closed));
         assert!(err.is_recoverable());
+    }
+
+    #[test]
+    fn stall_idr_nudges_are_bounded_for_static_paused_screens() {
+        let t0 = Instant::now();
+        // Before 4s, no nudge.
+        assert!(!should_send_stall_idr(Duration::from_secs(3), 0, None, t0));
+        // At 4s, first nudge fires.
+        let t4 = t0 + Duration::from_secs(4);
+        assert!(should_send_stall_idr(Duration::from_secs(4), 0, None, t4));
+        // Immediately after first nudge, rate-limited until another 4s pass.
+        assert!(!should_send_stall_idr(
+            Duration::from_secs(6),
+            1,
+            Some(t4),
+            t0 + Duration::from_secs(6)
+        ));
+        // At 8s, second nudge fires.
+        let t8 = t0 + Duration::from_secs(8);
+        assert!(should_send_stall_idr(
+            Duration::from_secs(8),
+            1,
+            Some(t4),
+            t8
+        ));
+        // After 2 nudges on a paused screen, stop spamming IDR requests.
+        assert!(!should_send_stall_idr(
+            Duration::from_secs(60),
+            VIDEO_STALL_MAX_IDR_NUDGES,
+            Some(t8),
+            t0 + Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn rtsp_control_liveness_distinguishes_paused_screen_from_dead_link() {
+        let t0 = Instant::now();
+        // Healthy paused screen: M16 / IDR responses clear unanswered_rtsp_since.
+        assert!(!should_timeout_unanswered_rtsp(
+            None,
+            t0 + Duration::from_secs(600)
+        ));
+        // Probe just sent: still within timeout.
+        assert!(!should_timeout_unanswered_rtsp(
+            Some(t0),
+            t0 + Duration::from_secs(11)
+        ));
+        // Dead link: RTSP control unanswered for >= 12s triggers reconnect.
+        assert!(should_timeout_unanswered_rtsp(
+            Some(t0),
+            t0 + RTSP_CONTROL_RESPONSE_TIMEOUT
+        ));
     }
 }
