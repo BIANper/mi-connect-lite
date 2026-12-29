@@ -751,7 +751,7 @@ fn run_mirror_with_audio(
                                     let cfg = WfdConfig {
                                         server,
                                         connect_timeout: Duration::from_secs(5),
-                                        prefer_tcp_interleaved: false,
+                                        prefer_tcp_interleaved: true,
                                         auth_key: None,
                                         preferred_video_size: None,
                                         emit_raw_ts: false,

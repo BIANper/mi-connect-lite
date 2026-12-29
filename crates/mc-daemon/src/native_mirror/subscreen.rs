@@ -369,7 +369,7 @@ fn stream(
     let wfd = WfdConfig {
         server: peer,
         connect_timeout: Duration::from_secs(5),
-        prefer_tcp_interleaved: false,
+        prefer_tcp_interleaved: true,
         auth_key: None,
         preferred_video_size: None,
         emit_raw_ts: false,

@@ -15,6 +15,8 @@ static QUEUE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static QUEUE_MAX_NS: AtomicU64 = AtomicU64::new(0);
 static DECODE_NS: AtomicU64 = AtomicU64::new(0);
 static DECODE_CALLS: AtomicU64 = AtomicU64::new(0);
+static DECODE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static DROPPED_INPUT: AtomicU64 = AtomicU64::new(0);
 static CONVERT_NS: AtomicU64 = AtomicU64::new(0);
 static CONVERT_CALLS: AtomicU64 = AtomicU64::new(0);
 static PAINT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +46,16 @@ pub fn record_queue_wait(wait: Duration) {
 pub fn record_decode(took: Duration) {
     DECODE_NS.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
     DECODE_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one Media Foundation decode error (waiting for recovery keyframe).
+pub fn record_decode_error() {
+    DECODE_ERRORS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one non-keyframe access unit dropped because the decoder queue was full.
+pub fn record_input_dropped() {
+    DROPPED_INPUT.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Time spent in the fused NV12 → scaled BGRA conversion.
@@ -95,6 +107,8 @@ pub fn take_summary() -> Option<String> {
     let queue_max = take(&QUEUE_MAX_NS);
     let decode_ns = take(&DECODE_NS);
     let decode_calls = take(&DECODE_CALLS);
+    let decode_errors = take(&DECODE_ERRORS);
+    let dropped_input = take(&DROPPED_INPUT);
     let convert_ns = take(&CONVERT_NS);
     let convert_calls = take(&CONVERT_CALLS);
     let painted = take(&PAINT_COUNT);
@@ -122,6 +136,11 @@ pub fn take_summary() -> Option<String> {
             " | 解码 {} 次 {:.2} ms/次",
             decode_calls,
             decode_ns as f64 / 1_000_000.0 / decode_calls as f64
+        ));
+    }
+    if decode_errors > 0 || dropped_input > 0 {
+        out.push_str(&format!(
+            " | 异常 err={decode_errors} qdrop={dropped_input}"
         ));
     }
     if queue_wait > 0 || queue_max > 0 {

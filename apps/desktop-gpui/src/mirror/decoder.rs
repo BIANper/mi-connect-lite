@@ -223,7 +223,7 @@ pub enum Command {
 ///
 /// Bounding the channel prevents unbounded RAM growth if decode stalls; non-keyframe
 /// pictures are dropped cleanly when full while keyframes and control commands wait.
-const DECODER_QUEUE_CAPACITY: usize = 32;
+const DECODER_QUEUE_CAPACITY: usize = 64;
 
 /// A running decoder thread.
 pub struct Decoder {
@@ -340,7 +340,10 @@ impl Decoder {
                     self.latest_feed.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    super::diag::record_input_dropped();
+                    true
+                }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
             }
         } else {
@@ -547,23 +550,25 @@ fn run(context: RunContext) {
             if let Err(error) = decoded {
                 // A corrupt unit is not fatal: flush and recover at the next keyframe.
                 needs_flush_on_keyframe = true;
+                super::diag::record_decode_error();
                 if error.code() != MF_E_INVALIDREQUEST {
                     eprintln!("<- mirror decode error: {}", describe(&error));
                 }
                 continue;
             }
-            // Only discard an already-decoded picture when a real backlog of >= 2 newer
-            // access units is waiting and we emitted a frame very recently; skipping on
-            // a 1-frame Wi-Fi jitter burst drops smooth 60 fps animation frames.
+            // Only skip the expensive CPU NV12→BGRA conversion when a real backlog
+            // of >= 2 newer access units is waiting. Zero-copy GPU presentation via
+            // DirectComposition takes ~0.07 ms per frame and should never drop frames
+            // on short jitter bursts.
             let backlog = latest_feed.load(Ordering::Relaxed).saturating_sub(feed_index);
-            let superseded = backlog >= 2
+            let cpu_superseded = backlog >= 2
                 && last_emitted.is_some_and(|at| at.elapsed() < Duration::from_millis(8));
             for picture in pictures {
-                if superseded {
-                    continue;
-                }
                 match picture {
                     DecodedPicture::Cpu(picture) => {
+                        if cpu_superseded {
+                            continue;
+                        }
                         // Hot path: decode → (fused) scale → BGRA happens here,
                         // synchronously, before the next access unit is read.
                         let convert_started = Instant::now();

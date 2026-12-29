@@ -8,18 +8,20 @@ const TS_PACKET_SIZE: usize = 188;
 const TS_SYNC_BYTE: u8 = 0x47;
 const STREAM_TYPE_H264: u8 = 0x1B;
 const STREAM_TYPE_HEVC: u8 = 0x24;
-/// Holds a full 160 KB IDR burst (~120 RTP packets) so a single missing packet
-/// near the start of a keyframe does not force premature eviction before NACK
-/// retransmission arrives.
+/// Holds a full 160 KB IDR burst (~120 RTP packets) so out-of-order packets
+/// inside a keyframe burst are not prematurely evicted.
 const RTP_REORDER_CAPACITY: usize = 128;
-/// Matches the official `MiPlay` receiver hold budget (~80-100 ms) so an RTCP
-/// Generic NACK retransmission over Wi-Fi has time to arrive before skipping.
-const RTP_REORDER_MAX_HOLD: Duration = Duration::from_millis(80);
-/// Wait briefly before sending the first NACK so trivial 1-2 ms Wi-Fi swaps do
-/// not generate unnecessary retransmissions.
-const RTP_NACK_INITIAL_DELAY: Duration = Duration::from_millis(4);
+/// Short hold window for UDP Wi-Fi packet swaps and fast LAN NACK replies.
+/// `MiPlay`'s `MP2T` sender (`queueTSPackets`) does not buffer packets for
+/// retransmission, so waiting longer (e.g. 80-100 ms) only stalls playback on
+/// every permanently lost packet.
+const RTP_REORDER_MAX_HOLD: Duration = Duration::from_millis(18);
+/// Send the first RTCP Generic NACK immediately on detecting a sequence gap
+/// (matching `MiPlay` `RTPSink::parseRTP`), so any firmware that supports MP2T
+/// NACK can reply within the short hold window.
+const RTP_NACK_INITIAL_DELAY: Duration = Duration::ZERO;
 /// Retry NACK once if the first request or its retransmission was lost.
-const RTP_NACK_RETRY_DELAY: Duration = Duration::from_millis(25);
+const RTP_NACK_RETRY_DELAY: Duration = Duration::from_millis(10);
 const RTP_REORDER_RESET_JUMP: i16 = 1024;
 
 /// Video elementary stream codec identified in the MPEG-2 PMT.
@@ -119,7 +121,7 @@ pub struct RtpReorderBuffer {
     next_seq: Option<u16>,
     pending: Vec<(u16, Instant, Vec<u8>)>,
     nack_sent: Vec<(u16, Instant, u8)>,
-    had_loss: bool,
+    lost_since_check: u16,
     last_ssrc: Option<u32>,
     base_seq: u32,
     max_seq: u16,
@@ -138,7 +140,7 @@ impl RtpReorderBuffer {
             next_seq: None,
             pending: Vec::new(),
             nack_sent: Vec::new(),
-            had_loss: false,
+            lost_since_check: 0,
             last_ssrc: None,
             base_seq: 0,
             max_seq: 0,
@@ -169,10 +171,10 @@ impl RtpReorderBuffer {
         self.last_ssrc
     }
 
-    /// Returns whether any missing RTP sequence numbers were permanently skipped
-    /// since the last check, clearing the flag.
-    pub fn take_had_loss(&mut self) -> bool {
-        std::mem::take(&mut self.had_loss)
+    /// Returns how many missing RTP sequence numbers were permanently skipped
+    /// since the last check, resetting the counter to zero.
+    pub fn take_lost_count(&mut self) -> u16 {
+        std::mem::take(&mut self.lost_since_check)
     }
 
     /// Returns and resets accumulated reorder statistics.
@@ -384,7 +386,7 @@ impl RtpReorderBuffer {
                 self.pending.clear();
                 self.nack_sent.clear();
                 self.next_seq = Some(seq.wrapping_add(1));
-                self.had_loss = true;
+                self.lost_since_check = self.lost_since_check.saturating_add(1);
                 out.push(packet.to_vec());
             } else {
                 self.stats.duplicates += 1;
@@ -400,7 +402,9 @@ impl RtpReorderBuffer {
             }
             self.nack_sent.clear();
             self.next_seq = Some(seq.wrapping_add(1));
-            self.had_loss = true;
+            self.lost_since_check = self
+                .lost_since_check
+                .saturating_add(seq.wrapping_sub(expected));
             out.push(packet.to_vec());
             return out;
         }
@@ -422,7 +426,7 @@ impl RtpReorderBuffer {
                 self.stats.expired += 1;
                 self.stats.lost_packets += u64::from(gap);
                 self.stats.max_jump = self.stats.max_jump.max(gap);
-                self.had_loss = true;
+                self.lost_since_check = self.lost_since_check.saturating_add(gap);
             }
             self.next_seq = Some(s.wrapping_add(1));
             out.push(data);
@@ -447,7 +451,7 @@ impl RtpReorderBuffer {
                 self.stats.expired += 1;
                 self.stats.lost_packets += u64::from(gap);
                 self.stats.max_jump = self.stats.max_jump.max(gap);
-                self.had_loss = true;
+                self.lost_since_check = self.lost_since_check.saturating_add(gap);
             }
             self.next_seq = Some(seq.wrapping_add(1));
             out.push(data);
@@ -621,13 +625,22 @@ impl TsDemuxer {
         std::mem::take(&mut self.video_gap)
     }
 
-    /// Discards any in-progress PES assembly and flags a video gap after an
-    /// upstream RTP packet loss (even if the 4-bit TS continuity counter wraps
-    /// modulo 16 across the lost burst).
-    pub fn notify_rtp_loss(&mut self) {
-        self.pes_buf.clear();
-        self.video_continuity = None;
-        self.video_gap = true;
+    /// Handles an upstream RTP packet loss notification.
+    ///
+    /// Small 1–2 packet losses while idle between video PES frames (for example
+    /// an audio-only RTP packet) are left to the per-PID MPEG-TS continuity
+    /// counter so they never abort video or trigger unnecessary IDR requests.
+    /// Mid-PES losses or bursts large enough to wrap the 4-bit TS CC modulo 16
+    /// discard the partial PES and flag `video_gap`.
+    pub fn notify_rtp_loss(&mut self, lost_packets: u16) {
+        if lost_packets == 0 {
+            return;
+        }
+        if !self.pes_buf.is_empty() || lost_packets >= 3 {
+            self.pes_buf.clear();
+            self.video_continuity = None;
+            self.video_gap = true;
+        }
     }
 
     /// Returns and resets accumulated MPEG-TS demuxer statistics.
@@ -1036,51 +1049,42 @@ mod tests {
         assert_eq!(r0[0][12], 1);
         assert_eq!(buf.last_ssrc(), Some(0xDEAD_BEEF));
 
-        // Out-of-order across 65535 -> 0 wrap-around.
+        // Out-of-order across 65535 -> 0 wrap-around emits immediate NACK (0 ms delay).
         assert_eq!(buf.push(&make_rtp(0, 3), t0), Vec::<Vec<u8>>::new());
         assert_eq!(buf.push(&make_rtp(0, 3), t0), Vec::<Vec<u8>>::new());
-        // Before initial NACK delay (4 ms), no NACK is emitted yet.
-        assert_eq!(
-            buf.collect_nacks(t0 + Duration::from_millis(2)),
-            Vec::<(u16, u16)>::new()
-        );
-        // Once 4 ms elapses, a NACK is emitted for missing seq 65535.
-        assert_eq!(
-            buf.collect_nacks(t0 + Duration::from_millis(5)),
-            vec![(65535, 0)]
-        );
+        assert_eq!(buf.collect_nacks(t0), vec![(65535, 0)]);
         // Arriving retransmission drains 65535 + 0 in order with no loss flagged.
         let r1 = buf.push(&make_rtp(65535, 2), t0 + Duration::from_millis(6));
         let tags: Vec<u8> = r1.iter().map(|p| p[12]).collect();
         assert_eq!(tags, vec![2, 3]);
-        assert!(!buf.take_had_loss());
+        assert_eq!(buf.take_lost_count(), 0);
 
-        // Multi-packet gap packs PID + BLP and retries once before expiring at 80 ms.
+        // Multi-packet gap packs PID + BLP and retries once before expiring at 18 ms.
         assert_eq!(buf.push(&make_rtp(4, 5), t0), Vec::<Vec<u8>>::new());
         assert_eq!(
-            buf.collect_nacks(t0 + Duration::from_millis(5)),
+            buf.collect_nacks(t0),
             vec![(1, 0b11)] // missing 1, 2, 3 -> pid=1, blp bits 0 and 1
         );
-        // No duplicate NACK before retry delay.
+        // No duplicate NACK before retry delay (10 ms).
         assert_eq!(
-            buf.collect_nacks(t0 + Duration::from_millis(15)),
+            buf.collect_nacks(t0 + Duration::from_millis(5)),
             Vec::<(u16, u16)>::new()
         );
-        // Retry fires after initial + retry delay (29 ms).
+        // Retry fires after retry delay (10 ms).
         assert_eq!(
-            buf.collect_nacks(t0 + Duration::from_millis(35)),
+            buf.collect_nacks(t0 + Duration::from_millis(12)),
             vec![(1, 0b11)]
         );
-        // Still held before 80 ms hold deadline.
+        // Still held before 18 ms hold deadline.
         assert_eq!(
-            buf.drain_expired(t0 + Duration::from_millis(60)),
+            buf.drain_expired(t0 + Duration::from_millis(15)),
             Vec::<Vec<u8>>::new()
         );
-        let expired = buf.drain_expired(t0 + Duration::from_millis(90));
+        let expired = buf.drain_expired(t0 + Duration::from_millis(22));
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0][12], 5);
-        assert!(buf.take_had_loss());
-        assert!(!buf.take_had_loss());
+        assert_eq!(buf.take_lost_count(), 3);
+        assert_eq!(buf.take_lost_count(), 0);
 
         let stats = buf.take_stats();
         assert!(stats.reordered >= 1);
@@ -1210,6 +1214,31 @@ mod tests {
         start[3] = 0x13;
         assert_eq!(demux.push_media_packet(&start), []);
         assert!(demux.flush().unwrap().is_keyframe);
+    }
+
+    #[test]
+    fn notify_rtp_loss_ignores_small_idle_gap_but_flags_active_or_large_burst() {
+        let mut demux = TsDemuxer::new();
+        // Idle 1-2 packet loss (for example audio-only) does not force a video IDR.
+        demux.notify_rtp_loss(1);
+        assert!(!demux.take_video_gap());
+        demux.notify_rtp_loss(2);
+        assert!(!demux.take_video_gap());
+        // Larger burst (could wrap 4-bit TS CC) flags video_gap.
+        demux.notify_rtp_loss(3);
+        assert!(demux.take_video_gap());
+
+        // Single-packet loss while assembling a video PES discards it and flags video_gap.
+        let start = ts_packet(
+            0x101,
+            true,
+            &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x65],
+        );
+        assert_eq!(demux.push_media_packet(&start), []);
+        assert_ne!(demux.pes_buf.len(), 0);
+        demux.notify_rtp_loss(1);
+        assert_eq!(demux.pes_buf.len(), 0);
+        assert!(demux.take_video_gap());
     }
 
     #[test]

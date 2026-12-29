@@ -151,46 +151,68 @@ enum IncomingItem {
 
 struct RtspReader {
     buf: Vec<u8>,
+    read_pos: usize,
 }
 
 impl RtspReader {
     fn new() -> Self {
         Self {
             buf: Vec::with_capacity(64 * 1024),
+            read_pos: 0,
+        }
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.buf[self.read_pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.read_pos += n;
+        if self.read_pos >= self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 32 * 1024 {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
         }
     }
 
     fn feed(&mut self, bytes: &[u8]) {
+        if self.read_pos > 0 && self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     fn next_item(&mut self) -> Result<Option<IncomingItem>, WfdError> {
         loop {
-            if self.buf.is_empty() {
+            let view = self.pending();
+            if view.is_empty() {
                 return Ok(None);
             }
-            if self.buf[0] == b'$' {
-                if self.buf.len() < 4 {
+            if view[0] == b'$' {
+                if view.len() < 4 {
                     return Ok(None);
                 }
-                let channel = self.buf[1];
-                let len = usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]]));
-                if self.buf.len() < 4 + len {
+                let channel = view[1];
+                let len = usize::from(u16::from_be_bytes([view[2], view[3]]));
+                if view.len() < 4 + len {
                     return Ok(None);
                 }
-                let payload = self.buf[4..4 + len].to_vec();
-                self.buf.drain(..4 + len);
+                let payload = view[4..4 + len].to_vec();
+                self.consume(4 + len);
                 return Ok(Some(IncomingItem::Interleaved { channel, payload }));
             }
             // Trim leading stray CRLFs between messages.
-            if self.buf.starts_with(b"\r\n") {
-                self.buf.drain(..2);
+            if view.starts_with(b"\r\n") {
+                self.consume(2);
                 continue;
             }
-            let Some(hdr_end) = find_header_end(&self.buf) else {
+            let Some(hdr_end) = find_header_end(view) else {
                 return Ok(None);
             };
-            let hdr_text = String::from_utf8_lossy(&self.buf[..hdr_end]).into_owned();
+            let hdr_text = String::from_utf8_lossy(&view[..hdr_end]).into_owned();
             let mut lines = hdr_text.split("\r\n");
             let first = lines
                 .next()
@@ -206,11 +228,11 @@ impl RtspReader {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
             let total = hdr_end + 4 + content_len;
-            if self.buf.len() < total {
+            if view.len() < total {
                 return Ok(None);
             }
-            let body = String::from_utf8_lossy(&self.buf[hdr_end + 4..total]).into_owned();
-            self.buf.drain(..total);
+            let body = String::from_utf8_lossy(&view[hdr_end + 4..total]).into_owned();
+            self.consume(total);
 
             if first.starts_with("RTSP/") {
                 let mut parts = first.splitn(3, ' ');
@@ -288,8 +310,7 @@ fn wait_for_stream_data(
     }
 }
 
-fn configure_udp_recv_buffer(udp_sock: &UdpSocket) -> usize {
-    let sock = socket2::SockRef::from(udp_sock);
+fn configure_recv_buffer(sock: &socket2::SockRef<'_>) -> usize {
     for target in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
         if sock.set_recv_buffer_size(target).is_ok() {
             break;
@@ -359,10 +380,9 @@ fn build_rtcp_rr(sender_ssrc: u32, report_block: [u8; 24]) -> [u8; 32] {
 
 fn idr_retry_delay(retry_count: u32) -> Duration {
     match retry_count {
-        0 => Duration::ZERO,
-        1 => Duration::from_millis(350),
-        2 => Duration::from_millis(700),
-        _ => Duration::from_millis(1_200),
+        0 => Duration::from_millis(700),
+        1 => Duration::from_millis(1_200),
+        _ => Duration::from_millis(2_000),
     }
 }
 
@@ -392,6 +412,7 @@ pub fn run_wfd_client_with_refresh(
     let mut tcp = TcpStream::connect_timeout(&config.server, config.connect_timeout)?;
     tcp.set_read_timeout(Some(READ_SLICE))?;
     tcp.set_nodelay(true)?;
+    let _ = configure_recv_buffer(&socket2::SockRef::from(&tcp));
 
     let (udp_sock, rtcp_sock) = bind_rtp_rtcp_pair()?;
     udp_sock.set_nonblocking(true)?;
@@ -399,7 +420,7 @@ pub fn run_wfd_client_with_refresh(
         let _ = rtcp.set_nonblocking(true);
     }
     // Absorb keyframe bursts while the previous frame is handed to the decoder.
-    let udp_rcvbuf = configure_udp_recv_buffer(&udp_sock);
+    let udp_rcvbuf = configure_recv_buffer(&socket2::SockRef::from(&udp_sock));
     let udp_port = udp_sock.local_addr()?.port();
     let rtcp_port = rtcp_sock
         .as_ref()
@@ -655,7 +676,7 @@ pub fn run_wfd_client_with_refresh(
                     let resp_body = handle_server_request(
                         &method,
                         &body,
-                        active_transport,
+                        &mut active_transport,
                         udp_port,
                         config.preferred_video_size,
                         &mut presentation_url,
@@ -814,28 +835,28 @@ pub fn run_wfd_client_with_refresh(
             }
         }
 
+        let pending = reader.pending();
         if playing
             && !non_rtsp_logged
-            && reader.buf.len() >= 32
-            && reader.buf[0] != b'$'
-            && !reader.buf.starts_with(b"RTSP/")
-            && !reader.buf.starts_with(b"SET_PARAMETER")
-            && !reader.buf.starts_with(b"GET_PARAMETER")
-            && !reader.buf.starts_with(b"OPTIONS")
+            && pending.len() >= 32
+            && pending[0] != b'$'
+            && !pending.starts_with(b"RTSP/")
+            && !pending.starts_with(b"SET_PARAMETER")
+            && !pending.starts_with(b"GET_PARAMETER")
+            && !pending.starts_with(b"OPTIONS")
         {
             non_rtsp_logged = true;
-            let head_len = reader.buf.len().min(16);
+            let head_len = pending.len().min(16);
             eprintln!(
                 "<- WFD non-$ TCP buffer ({} bytes): {:02x?}",
-                reader.buf.len(),
-                &reader.buf[..head_len]
+                pending.len(),
+                &pending[..head_len]
             );
         }
 
-        let mut forward_ordered = |packets: Vec<Vec<u8>>, had_rtp_loss: bool| {
-            if had_rtp_loss {
-                demux.notify_rtp_loss();
-                awaiting_keyframe = true;
+        let mut forward_ordered = |packets: Vec<Vec<u8>>, lost_count: u16| {
+            if lost_count > 0 {
+                demux.notify_rtp_loss(lost_count);
             }
             for ordered in packets {
                 if config.emit_raw_ts {
@@ -859,7 +880,7 @@ pub fn run_wfd_client_with_refresh(
 
         if !udp_ready {
             let expired = rtp_reorder.drain_expired(Instant::now());
-            let lost = rtp_reorder.take_had_loss();
+            let lost = rtp_reorder.take_lost_count();
             forward_ordered(expired, lost);
             continue;
         }
@@ -879,14 +900,14 @@ pub fn run_wfd_client_with_refresh(
                         );
                     }
                     let ready = rtp_reorder.push(&udp_buf[..len], Instant::now());
-                    let lost = rtp_reorder.take_had_loss();
+                    let lost = rtp_reorder.take_lost_count();
                     forward_ordered(ready, lost);
                 }
                 Ok(_) | Err(_) => break,
             }
         }
         let expired = rtp_reorder.drain_expired(Instant::now());
-        let lost = rtp_reorder.take_had_loss();
+        let lost = rtp_reorder.take_lost_count();
         forward_ordered(expired, lost);
 
         #[cfg(not(unix))]
@@ -907,7 +928,7 @@ pub fn run_wfd_client_with_refresh(
                         );
                     }
                     let ready = rtp_reorder.push(&udp_buf[..len], Instant::now());
-                    let lost = rtp_reorder.take_had_loss();
+                    let lost = rtp_reorder.take_lost_count();
                     forward_ordered(ready, lost);
                 }
                 let _ = udp_sock.set_nonblocking(true);
@@ -1030,7 +1051,7 @@ struct ServerReply {
 fn handle_server_request(
     method: &str,
     body: &str,
-    transport: RtpTransport,
+    transport: &mut RtpTransport,
     udp_port: u16,
     preferred_video_size: Option<(u32, u32)>,
     presentation_url: &mut String,
@@ -1048,7 +1069,8 @@ fn handle_server_request(
                     body: String::new(),
                 };
             }
-            let reply = format_get_parameter_reply(body, transport, udp_port, preferred_video_size);
+            let reply =
+                format_get_parameter_reply(body, *transport, udp_port, preferred_video_size);
             ServerReply {
                 extra_headers: vec![("Content-Type", "text/parameters")],
                 body: reply,
@@ -1061,6 +1083,12 @@ fn handle_server_request(
                     if first_url.starts_with("rtsp://") {
                         presentation_url.clear();
                         presentation_url.push_str(first_url);
+                    }
+                } else if let Some(rest) = line.strip_prefix("wfd_client_rtp_ports:") {
+                    if rest.contains("UDP") && !rest.contains("TCP") {
+                        *transport = RtpTransport::UdpUnicast {
+                            local_port: udp_port,
+                        };
                     }
                 } else if let Some(rest) = line.strip_prefix("wfd_type_encryp:") {
                     on_event(WfdEvent::EncryptionParams {
@@ -1488,11 +1516,12 @@ mod tests {
     #[test]
     fn m3_get_parameter_ignores_unknown_keys_and_reports_video_capabilities() {
         let mut presentation_url = "rtsp://192.168.1.2/wfd1.0/streamid=0".to_owned();
+        let mut transport = RtpTransport::TcpInterleaved;
         let req_body = "wfd_video_formats\r\nwfd_video_enctype\r\nwfd_video_bitrate\r\nwfd_current_video_info\r\nwfd_client_rtp_ports\r\nwfd_msg_type: m3rq\r\n";
         let reply = handle_server_request(
             "GET_PARAMETER",
             req_body,
-            RtpTransport::TcpInterleaved,
+            &mut transport,
             51000,
             None,
             &mut presentation_url,
@@ -1511,6 +1540,18 @@ mod tests {
                 .contains("wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n")
         );
         assert!(!reply.body.contains("wfd_msg_type"));
+
+        // M4 SET_PARAMETER switching back to UDP updates active transport before SETUP.
+        let _ = handle_server_request(
+            "SET_PARAMETER",
+            "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 51000 0 mode=play\r\n",
+            &mut transport,
+            51000,
+            None,
+            &mut presentation_url,
+            &mut |_| {},
+        );
+        assert_eq!(transport, RtpTransport::UdpUnicast { local_port: 51000 });
     }
 
     #[test]
