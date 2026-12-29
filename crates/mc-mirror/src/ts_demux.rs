@@ -8,8 +8,18 @@ const TS_PACKET_SIZE: usize = 188;
 const TS_SYNC_BYTE: u8 = 0x47;
 const STREAM_TYPE_H264: u8 = 0x1B;
 const STREAM_TYPE_HEVC: u8 = 0x24;
-const RTP_REORDER_CAPACITY: usize = 32;
-const RTP_REORDER_MAX_HOLD: Duration = Duration::from_millis(10);
+/// Holds a full 160 KB IDR burst (~120 RTP packets) so a single missing packet
+/// near the start of a keyframe does not force premature eviction before NACK
+/// retransmission arrives.
+const RTP_REORDER_CAPACITY: usize = 128;
+/// Matches the official `MiPlay` receiver hold budget (~80-100 ms) so an RTCP
+/// Generic NACK retransmission over Wi-Fi has time to arrive before skipping.
+const RTP_REORDER_MAX_HOLD: Duration = Duration::from_millis(80);
+/// Wait briefly before sending the first NACK so trivial 1-2 ms Wi-Fi swaps do
+/// not generate unnecessary retransmissions.
+const RTP_NACK_INITIAL_DELAY: Duration = Duration::from_millis(4);
+/// Retry NACK once if the first request or its retransmission was lost.
+const RTP_NACK_RETRY_DELAY: Duration = Duration::from_millis(25);
 const RTP_REORDER_RESET_JUMP: i16 = 1024;
 
 /// Video elementary stream codec identified in the MPEG-2 PMT.
@@ -32,6 +42,8 @@ pub struct RtpPacket<'a> {
     pub sequence: u16,
     /// RTP timestamp.
     pub timestamp: u32,
+    /// Synchronization source identifier (`SSRC`).
+    pub ssrc: u32,
     /// Underlying media payload (with CSRC, header extension, and padding removed).
     pub payload: &'a [u8],
 }
@@ -73,6 +85,7 @@ pub fn parse_rtp_packet(packet: &[u8]) -> Option<RtpPacket<'_>> {
         marker: (packet[1] & 0x80) != 0,
         sequence: u16::from_be_bytes([packet[2], packet[3]]),
         timestamp: u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
+        ssrc: u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]),
         payload: &packet[offset..end],
     })
 }
@@ -94,17 +107,26 @@ pub struct RtpReorderStats {
     pub max_jump: u16,
 }
 
-/// Small low-latency RTP sequence reorder buffer for UDP WFD streams.
+/// Low-latency RTP sequence reorder buffer and NACK/RR tracker for UDP WFD streams.
 ///
-/// Wi-Fi frequently delivers a pair of packets out of order. Passing them
-/// straight to [`TsDemuxer`] triggers a continuity gap, discards the current
-/// frame, and requests a full IDR keyframe burst — creating a self-reinforcing
-/// stutter loop. In-order packets bypass the buffer with zero added latency;
-/// out-of-order packets wait up to 10 ms (or 32 packets) before releasing.
+/// Wi-Fi frequently reorders or drops individual UDP packets. In-order packets
+/// bypass the buffer with zero added latency; out-of-order packets wait up to
+/// 80 ms (or 128 packets) while [`Self::collect_nacks`] schedules RFC 4585
+/// Generic NACK retransmission requests over RTCP before falling back to a gap
+/// release.
 #[derive(Debug, Default)]
 pub struct RtpReorderBuffer {
     next_seq: Option<u16>,
     pending: Vec<(u16, Instant, Vec<u8>)>,
+    nack_sent: Vec<(u16, Instant, u8)>,
+    had_loss: bool,
+    last_ssrc: Option<u32>,
+    base_seq: u32,
+    max_seq: u16,
+    cycles: u32,
+    received: u32,
+    expected_prior: u32,
+    received_prior: u32,
     stats: RtpReorderStats,
 }
 
@@ -115,6 +137,15 @@ impl RtpReorderBuffer {
         Self {
             next_seq: None,
             pending: Vec::new(),
+            nack_sent: Vec::new(),
+            had_loss: false,
+            last_ssrc: None,
+            base_seq: 0,
+            max_seq: 0,
+            cycles: 0,
+            received: 0,
+            expected_prior: 0,
+            received_prior: 0,
             stats: RtpReorderStats {
                 packets: 0,
                 reordered: 0,
@@ -132,6 +163,18 @@ impl RtpReorderBuffer {
         !self.pending.is_empty()
     }
 
+    /// Returns the most recently observed RTP `SSRC`, if any packet has arrived.
+    #[must_use]
+    pub const fn last_ssrc(&self) -> Option<u32> {
+        self.last_ssrc
+    }
+
+    /// Returns whether any missing RTP sequence numbers were permanently skipped
+    /// since the last check, clearing the flag.
+    pub fn take_had_loss(&mut self) -> bool {
+        std::mem::take(&mut self.had_loss)
+    }
+
     /// Returns and resets accumulated reorder statistics.
     pub fn take_stats(&mut self) -> RtpReorderStats {
         std::mem::take(&mut self.stats)
@@ -142,12 +185,78 @@ impl RtpReorderBuffer {
         seq.wrapping_sub(expected) as i16
     }
 
+    fn record_rr_seq(&mut self, seq: u16) {
+        if self.received == 0 {
+            self.base_seq = u32::from(seq);
+            self.max_seq = seq;
+            self.cycles = 0;
+            self.expected_prior = 0;
+            self.received_prior = 0;
+            self.received = 1;
+            return;
+        }
+        self.received = self.received.wrapping_add(1);
+        let delta = Self::seq_delta(seq, self.max_seq);
+        if delta > 0 {
+            if seq < self.max_seq {
+                self.cycles = self.cycles.wrapping_add(0x0001_0000);
+            }
+            self.max_seq = seq;
+        }
+    }
+
+    /// Builds a 24-byte RFC 3550 Receiver Report block for the active RTP SSRC.
+    pub fn build_rr_report_block(&mut self, lsr: u32, dlsr: u32) -> Option<[u8; 24]> {
+        let ssrc = self.last_ssrc?;
+        if self.received == 0 {
+            return None;
+        }
+        let extended_max = self.cycles | u32::from(self.max_seq);
+        let expected = extended_max.wrapping_sub(self.base_seq).wrapping_add(1);
+        let expected_interval = expected.wrapping_sub(self.expected_prior);
+        self.expected_prior = expected;
+        let received_interval = self.received.wrapping_sub(self.received_prior);
+        self.received_prior = self.received;
+        let lost_interval = expected_interval.saturating_sub(received_interval);
+        let fraction_lost = if expected_interval == 0 || lost_interval == 0 {
+            0_u8
+        } else {
+            u8::try_from(((u64::from(lost_interval) << 8) / u64::from(expected_interval)).min(255))
+                .unwrap_or(255)
+        };
+        let cumulative_lost = i64::from(expected) - i64::from(self.received);
+        let clamped_lost = cumulative_lost.clamp(-0x0080_0000, 0x007f_ffff);
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let lost_24 = (clamped_lost as i32 as u32) & 0x00ff_ffff;
+
+        let mut block = [0_u8; 24];
+        block[0..4].copy_from_slice(&ssrc.to_be_bytes());
+        block[4] = fraction_lost;
+        block[5] = ((lost_24 >> 16) & 0xff) as u8;
+        block[6] = ((lost_24 >> 8) & 0xff) as u8;
+        block[7] = (lost_24 & 0xff) as u8;
+        block[8..12].copy_from_slice(&extended_max.to_be_bytes());
+        // Interarrival jitter left at 0 (matches MiPlay RTPSink::Source::addReportBlock).
+        block[16..20].copy_from_slice(&lsr.to_be_bytes());
+        block[20..24].copy_from_slice(&dlsr.to_be_bytes());
+        Some(block)
+    }
+
     fn earliest_index(&self, expected: u16) -> Option<usize> {
         self.pending
             .iter()
             .enumerate()
             .min_by_key(|(_, (seq, _, _))| Self::seq_delta(*seq, expected))
             .map(|(idx, _)| idx)
+    }
+
+    fn prune_nack_state(&mut self) {
+        let Some(expected) = self.next_seq else {
+            self.nack_sent.clear();
+            return;
+        };
+        self.nack_sent
+            .retain(|(seq, _, _)| Self::seq_delta(*seq, expected) >= 0);
     }
 
     fn drain_contiguous(&mut self, out: &mut Vec<Vec<u8>>) {
@@ -160,6 +269,91 @@ impl RtpReorderBuffer {
             self.stats.reordered += 1;
             out.push(data);
         }
+        self.prune_nack_state();
+    }
+
+    /// Returns `(pid, blp)` RFC 4585 Generic NACK entries for missing sequence
+    /// numbers that have waited long enough for an initial or retry NACK.
+    pub fn collect_nacks(&mut self, now: Instant) -> Vec<(u16, u16)> {
+        let Some(expected) = self.next_seq else {
+            self.nack_sent.clear();
+            return Vec::new();
+        };
+        if self.pending.is_empty() {
+            self.nack_sent.clear();
+            return Vec::new();
+        }
+        let Some(earliest_idx) = self.earliest_index(expected) else {
+            return Vec::new();
+        };
+        let earliest_arrival = self.pending[earliest_idx].1;
+        let max_delta = self
+            .pending
+            .iter()
+            .map(|(seq, _, _)| Self::seq_delta(*seq, expected))
+            .filter(|&d| d > 0)
+            .max()
+            .unwrap_or(0)
+            .min(64);
+        if max_delta <= 0 {
+            return Vec::new();
+        }
+
+        let mut missing_due = Vec::new();
+        #[allow(clippy::cast_sign_loss)]
+        let span = max_delta as u16;
+        for offset in 0..span {
+            let seq = expected.wrapping_add(offset);
+            if self.pending.iter().any(|(s, _, _)| *s == seq) {
+                continue;
+            }
+            let due = if let Some((_, first_seen, count)) =
+                self.nack_sent.iter_mut().find(|(s, _, _)| *s == seq)
+            {
+                let waited = now.saturating_duration_since(*first_seen);
+                if *count == 0 && waited >= RTP_NACK_INITIAL_DELAY {
+                    *count = 1;
+                    true
+                } else if *count == 1 && waited >= RTP_NACK_INITIAL_DELAY + RTP_NACK_RETRY_DELAY {
+                    *count = 2;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                let first_seen = earliest_arrival.min(now);
+                let waited = now.saturating_duration_since(first_seen);
+                let initial_due = waited >= RTP_NACK_INITIAL_DELAY;
+                self.nack_sent
+                    .push((seq, first_seen, u8::from(initial_due)));
+                initial_due
+            };
+            if due {
+                missing_due.push(seq);
+            }
+        }
+        if missing_due.is_empty() {
+            return Vec::new();
+        }
+
+        let mut nacks = Vec::new();
+        let mut idx = 0_usize;
+        while idx < missing_due.len() {
+            let pid = missing_due[idx];
+            let mut blp = 0_u16;
+            idx += 1;
+            while idx < missing_due.len() {
+                let diff = missing_due[idx].wrapping_sub(pid);
+                if (1..=16).contains(&diff) {
+                    blp |= 1_u16 << (diff - 1);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            nacks.push((pid, blp));
+        }
+        nacks
     }
 
     /// Inserts a received UDP packet and returns packets ready in sequence order.
@@ -168,6 +362,8 @@ impl RtpReorderBuffer {
             return vec![packet.to_vec()];
         };
         self.stats.packets += 1;
+        self.last_ssrc = Some(rtp.ssrc);
+        self.record_rr_seq(rtp.sequence);
         let seq = rtp.sequence;
         let Some(expected) = self.next_seq else {
             self.next_seq = Some(seq.wrapping_add(1));
@@ -186,7 +382,9 @@ impl RtpReorderBuffer {
             if delta < -RTP_REORDER_RESET_JUMP {
                 // Stream restarted or sequence jumped far backwards.
                 self.pending.clear();
+                self.nack_sent.clear();
                 self.next_seq = Some(seq.wrapping_add(1));
+                self.had_loss = true;
                 out.push(packet.to_vec());
             } else {
                 self.stats.duplicates += 1;
@@ -200,7 +398,9 @@ impl RtpReorderBuffer {
             for (_, _, data) in self.pending.drain(..) {
                 out.push(data);
             }
+            self.nack_sent.clear();
             self.next_seq = Some(seq.wrapping_add(1));
+            self.had_loss = true;
             out.push(packet.to_vec());
             return out;
         }
@@ -222,6 +422,7 @@ impl RtpReorderBuffer {
                 self.stats.expired += 1;
                 self.stats.lost_packets += u64::from(gap);
                 self.stats.max_jump = self.stats.max_jump.max(gap);
+                self.had_loss = true;
             }
             self.next_seq = Some(s.wrapping_add(1));
             out.push(data);
@@ -246,6 +447,7 @@ impl RtpReorderBuffer {
                 self.stats.expired += 1;
                 self.stats.lost_packets += u64::from(gap);
                 self.stats.max_jump = self.stats.max_jump.max(gap);
+                self.had_loss = true;
             }
             self.next_seq = Some(seq.wrapping_add(1));
             out.push(data);
@@ -417,6 +619,15 @@ impl TsDemuxer {
 
     pub(crate) fn take_video_gap(&mut self) -> bool {
         std::mem::take(&mut self.video_gap)
+    }
+
+    /// Discards any in-progress PES assembly and flags a video gap after an
+    /// upstream RTP packet loss (even if the 4-bit TS continuity counter wraps
+    /// modulo 16 across the lost burst).
+    pub fn notify_rtp_loss(&mut self) {
+        self.pes_buf.clear();
+        self.video_continuity = None;
+        self.video_gap = true;
     }
 
     /// Returns and resets accumulated MPEG-TS demuxer statistics.
@@ -804,17 +1015,18 @@ mod tests {
         assert_eq!(parsed.payload_type, 33);
         assert_eq!(parsed.sequence, 7);
         assert_eq!(parsed.timestamp, 1000);
+        assert_eq!(parsed.ssrc, 0x1234_5678);
         assert_eq!(parsed.payload, b"PAYLOAD");
     }
 
     fn make_rtp(seq: u16, tag: u8) -> Vec<u8> {
-        let mut pkt = vec![0x80, 33, 0, 0, 0, 0, 0, 90, 0, 0, 0, 1, tag];
+        let mut pkt = vec![0x80, 33, 0, 0, 0, 0, 0, 90, 0xde, 0xad, 0xbe, 0xef, tag];
         pkt[2..4].copy_from_slice(&seq.to_be_bytes());
         pkt
     }
 
     #[test]
-    fn rtp_reorder_buffer_absorbs_swaps_duplicates_and_wraps() {
+    fn rtp_reorder_buffer_absorbs_swaps_duplicates_nacks_and_wraps() {
         let mut buf = RtpReorderBuffer::new();
         let t0 = Instant::now();
 
@@ -822,30 +1034,66 @@ mod tests {
         let r0 = buf.push(&make_rtp(65534, 1), t0);
         assert_eq!(r0.len(), 1);
         assert_eq!(r0[0][12], 1);
+        assert_eq!(buf.last_ssrc(), Some(0xDEAD_BEEF));
 
         // Out-of-order across 65535 -> 0 wrap-around.
         assert_eq!(buf.push(&make_rtp(0, 3), t0), Vec::<Vec<u8>>::new());
         assert_eq!(buf.push(&make_rtp(0, 3), t0), Vec::<Vec<u8>>::new());
-        let r1 = buf.push(&make_rtp(65535, 2), t0);
+        // Before initial NACK delay (4 ms), no NACK is emitted yet.
+        assert_eq!(
+            buf.collect_nacks(t0 + Duration::from_millis(2)),
+            Vec::<(u16, u16)>::new()
+        );
+        // Once 4 ms elapses, a NACK is emitted for missing seq 65535.
+        assert_eq!(
+            buf.collect_nacks(t0 + Duration::from_millis(5)),
+            vec![(65535, 0)]
+        );
+        // Arriving retransmission drains 65535 + 0 in order with no loss flagged.
+        let r1 = buf.push(&make_rtp(65535, 2), t0 + Duration::from_millis(6));
         let tags: Vec<u8> = r1.iter().map(|p| p[12]).collect();
         assert_eq!(tags, vec![2, 3]);
+        assert!(!buf.take_had_loss());
 
-        // Genuine loss releases after hold deadline without stalling forever.
-        assert_eq!(buf.push(&make_rtp(2, 5), t0), Vec::<Vec<u8>>::new());
+        // Multi-packet gap packs PID + BLP and retries once before expiring at 80 ms.
+        assert_eq!(buf.push(&make_rtp(4, 5), t0), Vec::<Vec<u8>>::new());
         assert_eq!(
-            buf.drain_expired(t0 + Duration::from_millis(5)),
+            buf.collect_nacks(t0 + Duration::from_millis(5)),
+            vec![(1, 0b11)] // missing 1, 2, 3 -> pid=1, blp bits 0 and 1
+        );
+        // No duplicate NACK before retry delay.
+        assert_eq!(
+            buf.collect_nacks(t0 + Duration::from_millis(15)),
+            Vec::<(u16, u16)>::new()
+        );
+        // Retry fires after initial + retry delay (29 ms).
+        assert_eq!(
+            buf.collect_nacks(t0 + Duration::from_millis(35)),
+            vec![(1, 0b11)]
+        );
+        // Still held before 80 ms hold deadline.
+        assert_eq!(
+            buf.drain_expired(t0 + Duration::from_millis(60)),
             Vec::<Vec<u8>>::new()
         );
-        let expired = buf.drain_expired(t0 + Duration::from_millis(20));
+        let expired = buf.drain_expired(t0 + Duration::from_millis(90));
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0][12], 5);
+        assert!(buf.take_had_loss());
+        assert!(!buf.take_had_loss());
 
         let stats = buf.take_stats();
         assert!(stats.reordered >= 1);
         assert!(stats.duplicates >= 1);
         assert_eq!(stats.expired, 1);
-        assert_eq!(stats.lost_packets, 1);
-        assert_eq!(stats.max_jump, 1);
+        assert_eq!(stats.lost_packets, 3);
+        assert_eq!(stats.max_jump, 3);
+
+        // Receiver Report block encodes observed SSRC and extended highest seq.
+        let rr = buf.build_rr_report_block(0x1122_3344, 0x0001_0000).unwrap();
+        assert_eq!(&rr[0..4], &0xDEAD_BEEF_u32.to_be_bytes());
+        assert_eq!(&rr[16..20], &0x1122_3344_u32.to_be_bytes());
+        assert_eq!(&rr[20..24], &0x0001_0000_u32.to_be_bytes());
     }
 
     #[test]

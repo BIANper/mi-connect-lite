@@ -58,18 +58,19 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
     IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Media::MediaFoundation::{
     CMSH264DecoderMFT, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
-    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_COMPRESSED,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+    MF_MT_COMPRESSED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -477,6 +478,7 @@ fn run(context: RunContext) {
         let mut seq = 0_u64;
         let mut feed_index = 0_u64;
         let mut last_emitted: Option<Instant> = None;
+        let mut needs_flush_on_keyframe = false;
         let mut failure: Option<String> = None;
         while let Ok(command) = rx.recv() {
             if stop.load(Ordering::Acquire) {
@@ -534,29 +536,28 @@ fn run(context: RunContext) {
             let Some((_, active)) = decoder.as_mut() else {
                 continue;
             };
+            if needs_flush_on_keyframe && au.is_keyframe {
+                active.flush();
+                needs_flush_on_keyframe = false;
+            }
             let mut pictures = Vec::new();
             let decode_started = Instant::now();
             let decoded = active.decode(&au, &mut pictures);
             super::diag::record_decode(decode_started.elapsed());
             if let Err(error) = decoded {
-                // A corrupt unit is not fatal: the next keyframe recovers.
+                // A corrupt unit is not fatal: flush and recover at the next keyframe.
+                needs_flush_on_keyframe = true;
                 if error.code() != MF_E_INVALIDREQUEST {
                     eprintln!("<- mirror decode error: {}", describe(&error));
                 }
                 continue;
             }
-            // Access units must all be decoded (P-frames depend on them), but
-            // converting every stale picture makes the queue grow faster than
-            // real time at full3072×2048 resolution. If newer input is already
-            // queued, throw away this picture's output and catch up to latest.
-            // Dropping stale pictures is fine only while another picture is
-            // still being produced at a useful rate. If the decoder is ever
-            // slower than the input (for example an H.264 software path), the
-            // queue never empties and this check would discard every frame
-            // forever ("解出 0 帧"). Guarantee at least one emitted picture
-            // every ~16 ms even while input is still queued.
-            let superseded = feed_index < latest_feed.load(Ordering::Relaxed)
-                && last_emitted.is_some_and(|at| at.elapsed() < Duration::from_millis(16));
+            // Only discard an already-decoded picture when a real backlog of >= 2 newer
+            // access units is waiting and we emitted a frame very recently; skipping on
+            // a 1-frame Wi-Fi jitter burst drops smooth 60 fps animation frames.
+            let backlog = latest_feed.load(Ordering::Relaxed).saturating_sub(feed_index);
+            let superseded = backlog >= 2
+                && last_emitted.is_some_and(|at| at.elapsed() < Duration::from_millis(8));
             for picture in pictures {
                 if superseded {
                     continue;
@@ -1992,9 +1993,11 @@ impl OverlayPresenter {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                // Triple-buffered FLIP_DISCARD prevents Present(0, 0) from blocking
+                // on DWM VBlank while the previous front buffer is still scanned out.
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 Flags: 0,
             };
@@ -2307,12 +2310,16 @@ impl MfVideoDecoder {
             let transform = Self::instantiate_mft(codec)?;
             // Microsoft and vendor decoders may advertise the asynchronous model.
             // Unlocking it is mandatory before any synchronous ProcessInput/ProcessOutput.
-            if let Ok(attributes) = transform.GetAttributes()
-                && attributes
+            if let Ok(attributes) = transform.GetAttributes() {
+                if attributes
                     .GetUINT32(&MF_TRANSFORM_ASYNC)
                     .is_ok_and(|value| value != 0)
-            {
-                attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                {
+                    attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                }
+                // Request low-latency decode so the MFT emits each frame immediately
+                // instead of holding several pictures in a DPB reorder queue.
+                let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             let mut gpu_attached = false;
             if let Some(gpu) = gpu {
@@ -2391,6 +2398,16 @@ impl MfVideoDecoder {
                 return false;
             };
             gpu.present_composition(texture, subresource, visible_w, visible_h, target, color)
+        }
+    }
+
+    /// Flushes buffered decoder state before feeding a recovery keyframe.
+    unsafe fn flush(&mut self) {
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
     }
 

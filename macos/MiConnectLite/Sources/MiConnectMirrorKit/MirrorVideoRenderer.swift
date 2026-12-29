@@ -114,12 +114,15 @@ public enum MirrorVideoParser {
 // Decouples Annex-B parsing and VideoToolbox submission onto a dedicated serial
 // queue so UDP RTP reception never stalls behind CoreMedia/decoder work.
 final class MirrorVideoRenderer: @unchecked Sendable {
-    private static let maxPendingFrames = 8
+    // Keep enough headroom for transient UI/GCD scheduling bursts so we never
+    // drop a reference P-frame and stall VideoToolbox until the next IDR.
+    private static let maxPendingFrames = 32
 
     private let queue = DispatchQueue(label: "mcl.mirror.video", qos: .userInteractive)
     private let intake = NSLock()
     private var activeStreamID: UUID?
     private var pendingFrames = 0
+    private var droppedSinceKeyframe = false
 
     private let renderer: AVSampleBufferVideoRenderer
     private var streamID: UUID?
@@ -142,6 +145,7 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     func begin(streamID: UUID) {
         intake.withLock {
             activeStreamID = streamID
+            droppedSinceKeyframe = false
         }
         queue.async {
             self.streamID = streamID
@@ -156,19 +160,29 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     }
 
     func enqueue(annexB: Data, codec: MirrorCodec, pts90kHz: UInt64?, isKeyframe: Bool, streamID: UUID) {
-        let accepted: Bool = intake.withLock {
-            guard activeStreamID == streamID else { return false }
-            if !isKeyframe && pendingFrames >= Self.maxPendingFrames {
-                return false
+        let (accepted, flushOnThisKeyframe): (Bool, Bool) = intake.withLock {
+            guard activeStreamID == streamID else { return (false, false) }
+            if isKeyframe {
+                let hadDrop = droppedSinceKeyframe
+                droppedSinceKeyframe = false
+                pendingFrames += 1
+                return (true, hadDrop)
+            }
+            if droppedSinceKeyframe || pendingFrames >= Self.maxPendingFrames {
+                droppedSinceKeyframe = true
+                return (false, false)
             }
             pendingFrames += 1
-            return true
+            return (true, false)
         }
         guard accepted else { return }
 
         queue.async {
             defer {
                 self.intake.withLock { self.pendingFrames -= 1 }
+            }
+            if flushOnThisKeyframe {
+                self.refreshAtNextKeyframe = true
             }
             self.processFrame(
                 annexB: annexB,
@@ -260,6 +274,7 @@ final class MirrorVideoRenderer: @unchecked Sendable {
     func reset() {
         intake.withLock {
             activeStreamID = nil
+            droppedSinceKeyframe = false
         }
         queue.async {
             guard self.streamID != nil else { return }
