@@ -110,9 +110,18 @@ pub struct Settings {
     /// (`notifi_trans`, same-account phones only). Off by default: the phone
     /// must approve the subscription on first use.
     pub notification_sync: bool,
-    /// Whether dragging files from Explorer pops the floating quick-send shelf.
+    /// Whether dragging files from Explorer or third-party file managers pops
+    /// the floating quick-send shelf.
     #[serde(default = "default_true")]
     pub drop_shelf_enabled: bool,
+    /// Whether dragging from any unknown application into the bottom-right
+    /// corner hotzone pops the quick-send shelf (covers deferred-OLE managers).
+    #[serde(default = "default_true")]
+    pub drop_shelf_hotzone_enabled: bool,
+    /// Extra window class names or executable names (e.g. `ArkeWindow`,
+    /// `TotalCmd.exe`) allowed to pop the quick-send shelf immediately on drag.
+    #[serde(default)]
+    pub extra_drag_sources: Vec<String>,
     /// Whether clicking outside the main panel dismisses it like a Win11
     /// flyout. Disable this to keep the panel open while working in other apps.
     #[serde(default = "default_true")]
@@ -208,6 +217,8 @@ impl Default for Settings {
             listen_port: default_listen_port(),
             notification_sync: false,
             drop_shelf_enabled: true,
+            drop_shelf_hotzone_enabled: true,
+            extra_drag_sources: Vec::new(),
             hide_panel_on_blur: true,
             pinned_did: None,
             use_account: true,
@@ -432,6 +443,27 @@ mod tests {
         assert!(legacy.hide_panel_on_blur);
         let pinned: Settings = serde_json::from_str(r#"{"hide_panel_on_blur":false}"#).unwrap();
         assert!(!pinned.hide_panel_on_blur);
+    }
+
+    #[test]
+    fn drop_shelf_hotzone_and_extra_sources_default_and_roundtrip() {
+        let defaults = Settings::default();
+        assert!(defaults.drop_shelf_hotzone_enabled);
+        assert!(defaults.extra_drag_sources.is_empty());
+
+        let legacy: Settings = serde_json::from_str(r#"{"device_name":"old"}"#).unwrap();
+        assert!(legacy.drop_shelf_hotzone_enabled);
+        assert!(legacy.extra_drag_sources.is_empty());
+
+        let custom: Settings = serde_json::from_str(
+            r#"{"drop_shelf_hotzone_enabled":false,"extra_drag_sources":["ArkeWindow","TotalCmd.exe"]}"#,
+        )
+        .unwrap();
+        assert!(!custom.drop_shelf_hotzone_enabled);
+        assert_eq!(
+            custom.extra_drag_sources,
+            vec!["ArkeWindow", "TotalCmd.exe"]
+        );
     }
 
     #[test]

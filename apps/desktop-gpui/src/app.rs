@@ -625,6 +625,8 @@ pub struct RootView {
     mirror_volume_input: Entity<TextInput>,
     /// Mouse-wheel pixels-per-line input in Settings.
     mirror_wheel_input: Entity<TextInput>,
+    /// Comma-separated custom third-party file manager class/process names.
+    drag_sources_input: Entity<TextInput>,
     /// Manual `IP:port` input shared by the Share & Clipboard pages.
     manual_addr_input: Entity<TextInput>,
     /// Whether a manual address probe should also connect the clipboard mesh on success.
@@ -669,7 +671,11 @@ impl RootView {
         if autostart {
             view.start_service();
         }
-        crate::tray::set_drop_shelf_enabled(view.settings.drop_shelf_enabled);
+        crate::tray::set_drop_shelf_config(
+            view.settings.drop_shelf_enabled,
+            view.settings.drop_shelf_hotzone_enabled,
+            &view.settings.extra_drag_sources,
+        );
         if SERVICE_ENABLED.load(Ordering::SeqCst) {
             view.notif_permission = crate::tray::check_notification_permission();
             let now_secs = std::time::SystemTime::now()
@@ -791,6 +797,26 @@ impl RootView {
         )
         .detach();
 
+        let drag_sources_text =
+            mc_core::drag_source::format_custom_sources(&settings.extra_drag_sources);
+        let drag_sources_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-drag-sources-input",
+                drag_sources_text,
+                "类名或进程名，逗号分隔，如 ArkeWindow, TotalCmd.exe",
+                cx,
+            )
+        });
+        cx.subscribe(
+            &drag_sources_input,
+            |this, _, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Submitted(raw) = event {
+                    this.apply_drag_sources_input(raw.clone(), cx);
+                }
+            },
+        )
+        .detach();
+
         let mirror_default_volume = cx.new(|_| volume);
         let windows_hello_enabled = Arc::new(AtomicBool::new(settings.windows_hello_unlock));
         let view = Self {
@@ -865,6 +891,7 @@ impl RootView {
             device_name_input,
             mirror_volume_input,
             mirror_wheel_input,
+            drag_sources_input,
             manual_addr_input,
             manual_probe_connect_mesh: false,
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -2122,6 +2149,26 @@ impl RootView {
         });
     }
 
+    fn sync_drop_shelf_hook(&self) {
+        crate::tray::set_drop_shelf_config(
+            self.settings.drop_shelf_enabled,
+            self.settings.drop_shelf_hotzone_enabled,
+            &self.settings.extra_drag_sources,
+        );
+    }
+
+    fn apply_drag_sources_input(&mut self, raw: String, cx: &mut Context<Self>) {
+        let parsed = mc_core::drag_source::parse_custom_sources(&raw);
+        let formatted = mc_core::drag_source::format_custom_sources(&parsed);
+        self.settings.extra_drag_sources = parsed;
+        self.settings.save();
+        self.sync_drop_shelf_hook();
+        self.drag_sources_input.update(cx, |input, cx| {
+            input.set_text(formatted, cx);
+        });
+        cx.notify();
+    }
+
     /// Parses the wheel sensitivity input; invalid values revert.
     fn apply_mirror_wheel_input(&mut self, raw: String, cx: &mut Context<Self>) {
         match raw.trim().parse::<u32>() {
@@ -2299,7 +2346,8 @@ impl RootView {
                 }),
                 ..Default::default()
             },
-            move |_window, cx| {
+            move |window, cx| {
+                crate::touch::install_touch_scroll_for_window(window);
                 cx.new(|cx| {
                     crate::mirror::picker::AppPickerView::new(options, peer_name, on_open, cx)
                 })
@@ -6445,7 +6493,7 @@ impl RootView {
                             "drop-shelf",
                             (
                                 "全局拖拽快传小窗",
-                                "从资源管理器拖动文件或文件夹时，在右下角显示置顶快传窗口",
+                                "拖动文件时自动识别系统 OLE 拖拽、资源管理器与常见第三方文件管理器（Arke/Files/TC/DOpus 等）",
                             ),
                             self.settings.drop_shelf_enabled,
                             p,
@@ -6453,13 +6501,76 @@ impl RootView {
                                 this.settings.drop_shelf_enabled =
                                     !this.settings.drop_shelf_enabled;
                                 this.settings.save();
-                                crate::tray::set_drop_shelf_enabled(
-                                    this.settings.drop_shelf_enabled,
-                                );
+                                this.sync_drop_shelf_hook();
                                 cx.notify();
                             }),
                             cx,
                         ),
+                        {
+                            let extra_controls = div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(self.switch_row(
+                                    "drop-shelf-hotzone",
+                                    (
+                                        "拖至屏幕右下角通用呼出",
+                                        "任意软件内拖动文件并滑到屏幕右下角热区时自动弹起快传小窗，无需白名单",
+                                    ),
+                                    self.settings.drop_shelf_hotzone_enabled,
+                                    p,
+                                    cx.listener(|this, _, _window, cx| {
+                                        this.settings.drop_shelf_hotzone_enabled =
+                                            !this.settings.drop_shelf_hotzone_enabled;
+                                        this.settings.save();
+                                        this.sync_drop_shelf_hook();
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(caption(
+                                            "附加文件管理器（窗口类名或进程名，逗号分隔）",
+                                            p.text_secondary,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .child(self.drag_sources_input.clone()),
+                                                )
+                                                .child(ui::button(
+                                                    "settings-drag-sources-save",
+                                                    "保存",
+                                                    ui::ButtonVariant::Standard,
+                                                    p,
+                                                    cx.listener(|this, _, _window, cx| {
+                                                        let raw = this
+                                                            .drag_sources_input
+                                                            .read(cx)
+                                                            .text()
+                                                            .to_owned();
+                                                        this.apply_drag_sources_input(raw, cx);
+                                                    }),
+                                                )),
+                                        ),
+                                );
+                            if self.settings.drop_shelf_enabled {
+                                extra_controls.into_any_element()
+                            } else {
+                                extra_controls.opacity(0.55).into_any_element()
+                            }
+                        },
                     ],
                 ),
                 ui::section_gap(),
