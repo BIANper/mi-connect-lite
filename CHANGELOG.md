@@ -4,6 +4,50 @@ MiConnectLite 的版本变更记录。格式参考 [Keep a Changelog](https://ke
 
 发布时，GitHub Actions 会从本文件中读取与 `v*` 标签对应版本的章节作为 GitHub Release 说明。
 
+## [0.3.1] - 2026-12-29
+
+相较 v0.3.0，v0.3.1 新增了由 Rust 核心统一驱动的跨平台应用内自动更新与原地替换重启能力、Windows 三层通用文件拖拽检测与原生 DirectComposition 投屏合成层，并集中修复了双端妙享投屏的卡顿、横屏暂停断联、多点触控与 Windows 主投屏窗口等比缩放问题。
+
+### Added
+
+- **跨平台应用内自动更新与原地替换（Rust 统一核心）**：检查更新、平台/架构资产自动匹配、HTTPS 流式下载进度、`SHA256SUMS.txt` 严格校验、后台自动下载预验证与原地替换重启全部收口至 `mc-core::update`，双端设置页新增「自动检查更新（每 24 小时）」与「发现更新后自动下载」开关，支持取消下载与失败重试。
+  - **Windows**：纯 Rust `zip` 解压并校验 PE 头，使用 `self-replace` 安全替换运行中的 `MiConnectLite.exe`，拉起新版并通过 `--wait-for-exit` 等待旧进程释放单实例锁后无缝接管。
+  - **macOS**：通过 `ditto` 保留资源分叉与签名、`codesign --verify --deep --strict` 校验新包签名，脱离进程等待旧进程退出后原子替换 `.app`（失败自动回滚）并重启；目标目录只读时自动调起原生管理员授权弹窗。
+- **三层通用文件拖拽检测（Windows）**：快传接收框支持跨第三方文件管理器（如 Arke 等）通用识别文件拖出，不再仅限系统资源管理器白名单，并保留自定义额外来源配置；识别规则下沉至 `mc-core`。
+- **macOS 跨端解锁密码回退**：触控 ID 不可用或取消时，支持回退使用 Mac 系统密码完成跨端解锁验证。
+
+### Changed
+
+- **Windows 妙享桌面改用原生 DirectComposition 合成层**：升级至 `gpui-fast 0.1.25`，以原生零拷贝 DirectComposition 合成层替代独立透明叠加窗，消除叠加窗同步抖动并简化输入命中处理。
+- **跨平台核心进一步收口**：将触屏滚动惯性状态机、通用文件拖拽识别规则与完整自更新引擎统一收口至 Rust `mc-core`，移除 Windows 侧冗余的独立 `ureq` 与 `aws-lc-sys` 依赖。
+
+### Fixed
+
+- **妙享投屏流畅度与断流恢复（macOS & Windows）**：优先 TCP 交织传输并补齐 RTCP NACK/RR 与 WFD 格式协商，缩短 UDP 重排等待并恢复 IDR 请求冷却，修复间歇卡顿、动画掉帧与频繁请求 IDR；修复意外 EOF / `OnHide` / `TEARDOWN` 断流未感知与僵死并支持重连回退 UDP；增加断流 IDR 唤醒、帧失步保护与 RTSP 控制保活检测，修复横屏全屏视频暂停期间误判断联。
+- **触屏滑动与多点触控**：修复 Windows 面板与弹窗触屏惯性滑动、双端妙享桌面多点触控操控，以及 DirectComposition 模式下视频层遮挡 GPUI 鼠标命中事件的问题。
+- **Windows 投屏窗口比例与稳定性**：拦截 `WM_SIZING` 并在首帧与侧栏切换时自动贴合手机比例，严格锁定主投屏窗口等比缩放消除黑边；启动时禁用调试控制台 QuickEdit 模式防止误点控制台阻塞全进程；修复剪贴板子进程阻塞。
+- **macOS 投屏提示与窗口交互**：修复妙享投屏中心状态提示条在报错时被压缩过窄、看不到报错文字的问题；修复标题栏拖动跳动。
+
+### 下载
+
+- macOS 14+（Apple Silicon，arm64）：[MiConnectLite-0.3.1-macos-arm64.zip](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.1/MiConnectLite-0.3.1-macos-arm64.zip)
+- macOS 14+（Intel，x86_64）：[MiConnectLite-0.3.1-macos-x86_64.zip](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.1/MiConnectLite-0.3.1-macos-x86_64.zip)
+- Windows 11（x86_64）：[MiConnectLite-0.3.1-windows-x86_64.zip](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.1/MiConnectLite-0.3.1-windows-x86_64.zip)
+- Windows 11（ARM64，实验构建）：[MiConnectLite-0.3.1-windows-arm64.zip](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.1/MiConnectLite-0.3.1-windows-arm64.zip)
+- 校验文件：[SHA256SUMS.txt](https://github.com/CakeAL/mi-connect-lite/releases/download/v0.3.1/SHA256SUMS.txt)
+
+macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。功能与平台差异详见 [README](https://github.com/CakeAL/mi-connect-lite/blob/v0.3.1/README.md)。
+
+### 已知限制
+
+- 剪贴板同步目前只支持短文本（≤ 3072 字节），超长文本与图片的按需拉取尚未完善。
+- 非投屏状态下的独立剪贴板同步在部分 HyperOS 3 机型（如小米 13）上尚未完成真机复测确认。
+- Windows ARM64 构建为实验性产物，尚未在真实 ARM64 设备上完成端到端验收。
+- 手机端同账号互传卡片前缀（「我的」）固定来自手机本地资源，协议侧无法自定义该前缀，仅可通过切换 `lyraDeviceType` 改变机型与图标。
+- macOS 使用前请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
+- Windows 的 HEVC 投屏与手机相机依赖系统已安装的 Media Foundation HEVC 解码器；缺少时需通过提示安装 OEM HEVC 视频扩展。
+- Windows 的 OBS 桥接只提供本地 HTTP MPEG-TS 拉流，不支持 macOS 的 OBS Virtual Camera 直推；Windows 也无法在无驱动的情况下全局接管系统三指手势。
+
 ## [0.3.0] - 2026-12-26
 
 相较 v0.2.1，v0.3.0 重构了跨平台通知中心与设置页，新增隐私模式、设备类型切换、方案 C 拖放快传、传输审批、Windows ARM64 实验性构建，并集中修复了自 v0.2.1 以来反馈的 mDNS 解析、大文件传输、投屏、相机与剪贴板问题。

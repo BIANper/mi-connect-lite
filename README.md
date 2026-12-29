@@ -78,9 +78,9 @@ mi-connect-lite 用 **Rust** 实现 HyperConnect / Lyra 互操作，让 macOS �
 
 ## 下载
 
-**[下载最新稳定版（v0.3.0）](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
+**[下载最新稳定版（v0.3.1）](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
 
-发布说明与版本差异见 [v0.3.0 更新日志](CHANGELOG.md#030---2026-12-26)。如需提前体验 `main` 分支最新改动，可按下方步骤构建。
+发布说明与版本差异见 [v0.3.1 更新日志](CHANGELOG.md#031---2026-12-29)。如需提前体验 `main` 分支最新改动，可按下方步骤构建。
 
 | 系统 | 架构 | Release 资产 |
 | --- | --- | --- |
