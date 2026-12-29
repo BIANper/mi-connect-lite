@@ -299,6 +299,9 @@ impl MediaPipeline {
                         _ => {}
                     }
                 }
+                if let MirrorStateEvent::Stopped { reason } = &event {
+                    crate::logger::write_line("WARN", &format!("投屏状态停止：{reason}"));
+                }
                 if let Ok(mut queue) = events.lock() {
                     queue.push(event);
                 }

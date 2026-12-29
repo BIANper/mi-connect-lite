@@ -31,6 +31,15 @@ const RTCP_RR_INTERVAL: Duration = Duration::from_secs(2);
 const M16_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Interval for logging non-zero RTP reorder / NACK / IDR counters.
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// If no video access unit arrives for this long while `playing`, send a
+/// `wfd_idr_request` nudge to break `MiPlay` `TCPSession::mDropFrame` deadlocks
+/// (where the phone drops all P-frames waiting for an IDR after backpressure).
+const VIDEO_STALL_IDR_INTERVAL: Duration = Duration::from_secs(4);
+/// Maximum silent video gap (after repeated IDR nudges) before treating the
+/// stream as wedged and returning recoverable [`WfdError::Timeout`] to reconnect.
+const VIDEO_STALL_RECONNECT_TIMEOUT: Duration = Duration::from_secs(14);
+/// Maximum RTSP header bytes buffered before treating a non-`$` stream as desynced.
+const MAX_RTSP_HEADER_BYTES: usize = 64 * 1024;
 
 /// Transport mode requested / active on the RTSP media stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,7 +218,22 @@ impl RtspReader {
                 self.consume(2);
                 continue;
             }
+            if !looks_like_rtsp_start(view) {
+                let head_len = view.len().min(16);
+                eprintln!(
+                    "<- WFD TCP framing desynced ({} pending bytes): {:02x?}",
+                    view.len(),
+                    &view[..head_len]
+                );
+                return Err(WfdError::Closed);
+            }
             let Some(hdr_end) = find_header_end(view) else {
+                if view.len() > MAX_RTSP_HEADER_BYTES {
+                    eprintln!(
+                        "<- WFD RTSP header exceeded {MAX_RTSP_HEADER_BYTES} bytes without terminator"
+                    );
+                    return Err(WfdError::Closed);
+                }
                 return Ok(None);
             };
             let hdr_text = String::from_utf8_lossy(&view[..hdr_end]).into_owned();
@@ -263,6 +287,25 @@ impl RtspReader {
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// Checks whether a non-`$` pending buffer can still be the start of a valid
+/// RTSP request or response (printable ASCII on the start line, starting with
+/// an uppercase letter). Only inspects up to the first CR/LF so a short RTSP
+/// response followed immediately by a binary `$` interleaved frame stays valid.
+fn looks_like_rtsp_start(view: &[u8]) -> bool {
+    let Some(&first) = view.first() else {
+        return true;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    let line_end = view
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(view.len())
+        .min(32);
+    view[..line_end].iter().all(|&b| (0x20..=0x7E).contains(&b))
 }
 
 #[cfg(unix)]
@@ -411,6 +454,7 @@ pub fn run_wfd_client_with_refresh(
 ) -> Result<(), WfdError> {
     let mut tcp = TcpStream::connect_timeout(&config.server, config.connect_timeout)?;
     tcp.set_read_timeout(Some(READ_SLICE))?;
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
     tcp.set_nodelay(true)?;
     let _ = configure_recv_buffer(&socket2::SockRef::from(&tcp));
 
@@ -461,6 +505,8 @@ pub fn run_wfd_client_with_refresh(
     let mut last_sr: Option<(u32, Instant)> = None;
     let mut last_rr_sent = Instant::now();
     let mut last_m16_sent = Instant::now();
+    let mut last_video_at = Instant::now();
+    let mut last_stall_idr_at: Option<Instant> = None;
     let mut last_stats_log = Instant::now();
     let mut nacks_sent = 0_u64;
     let mut idrs_sent = 0_u64;
@@ -512,6 +558,32 @@ pub fn run_wfd_client_with_refresh(
             if now.saturating_duration_since(last_m16_sent) >= M16_KEEPALIVE_INTERVAL {
                 last_m16_sent = now;
                 if let Err(err) = send_m16_keepalive(&mut tcp, take_cseq(&mut next_cseq), sess)
+                    && !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                {
+                    return Err(err.into());
+                }
+            }
+            let silent_for = now.saturating_duration_since(last_video_at);
+            if silent_for >= VIDEO_STALL_RECONNECT_TIMEOUT {
+                eprintln!(
+                    "<- WFD video stalled for {}s without recovery, reconnecting",
+                    silent_for.as_secs()
+                );
+                return Err(WfdError::Timeout);
+            }
+            if silent_for >= VIDEO_STALL_IDR_INTERVAL
+                && last_stall_idr_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= VIDEO_STALL_IDR_INTERVAL)
+            {
+                last_stall_idr_at = Some(now);
+                last_idr_request = Some(now);
+                idrs_sent += 1;
+                eprintln!(
+                    "<- WFD video stalled for {}s, requesting IDR",
+                    silent_for.as_secs()
+                );
+                if let Err(err) =
+                    send_idr_request(&mut tcp, &presentation_url, take_cseq(&mut next_cseq), sess)
                     && !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
                 {
                     return Err(err.into());
@@ -658,12 +730,17 @@ pub fn run_wfd_client_with_refresh(
                                 on_event(WfdEvent::TransportStream(ts.to_vec()));
                             }
                         }
-                        if emit_media(
+                        let emitted = emit_media(
                             demux.push_media_packet(&payload),
                             &mut first_frame_logged,
                             &mut first_audio_logged,
                             &mut on_event,
-                        ) {
+                        );
+                        if emitted.saw_video {
+                            last_video_at = Instant::now();
+                            last_stall_idr_at = None;
+                        }
+                        if emitted.saw_keyframe {
                             awaiting_keyframe = false;
                             idr_retry_count = 0;
                         }
@@ -834,8 +911,11 @@ pub fn run_wfd_client_with_refresh(
                             }
                         }
                         playing = true;
-                        last_m16_sent = Instant::now();
-                        last_rr_sent = Instant::now();
+                        let play_now = Instant::now();
+                        last_m16_sent = play_now;
+                        last_rr_sent = play_now;
+                        last_video_at = play_now;
+                        last_stall_idr_at = None;
                         on_event(WfdEvent::Playing {
                             transport: active_transport,
                             presentation_url: presentation_url.clone(),
@@ -880,12 +960,17 @@ pub fn run_wfd_client_with_refresh(
                         on_event(WfdEvent::TransportStream(ts.to_vec()));
                     }
                 }
-                if emit_media(
+                let emitted = emit_media(
                     demux.push_media_packet(&ordered),
                     &mut first_frame_logged,
                     &mut first_audio_logged,
                     &mut on_event,
-                ) {
+                );
+                if emitted.saw_video {
+                    last_video_at = Instant::now();
+                    last_stall_idr_at = None;
+                }
+                if emitted.saw_keyframe {
                     awaiting_keyframe = false;
                     idr_retry_count = 0;
                 }
@@ -996,16 +1081,23 @@ pub fn run_wfd_client_with_refresh(
     Ok(())
 }
 
+struct EmittedMedia {
+    saw_video: bool,
+    saw_keyframe: bool,
+}
+
 fn emit_media(
     units: Vec<MediaAccessUnit>,
     first_frame_logged: &mut bool,
     first_audio_logged: &mut bool,
     on_event: &mut impl FnMut(WfdEvent),
-) -> bool {
+) -> EmittedMedia {
+    let mut saw_video = false;
     let mut saw_keyframe = false;
     for unit in units {
         match unit {
             MediaAccessUnit::Video(au) => {
+                saw_video = true;
                 if au.is_keyframe {
                     saw_keyframe = true;
                 }
@@ -1032,7 +1124,10 @@ fn emit_media(
             }
         }
     }
-    saw_keyframe
+    EmittedMedia {
+        saw_video,
+        saw_keyframe,
+    }
 }
 
 fn send_idr_request(tcp: &mut TcpStream, url: &str, cseq: u32, session: &str) -> io::Result<()> {
@@ -2047,6 +2142,30 @@ mod tests {
         )
         .expect_err("abrupt peer FIN must return WfdError::Closed");
         server_thread.join().expect("server thread");
+        assert!(matches!(err, WfdError::Closed));
+        assert!(err.is_recoverable());
+    }
+
+    #[test]
+    fn rtsp_reader_rejects_desynced_binary_stream_as_recoverable_closed() {
+        assert!(looks_like_rtsp_start(b"RTSP/1.0 200 OK\r\n"));
+        assert!(looks_like_rtsp_start(
+            b"RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n$\x00\x03\xbc"
+        ));
+        assert!(looks_like_rtsp_start(
+            b"GET_PARAMETER rtsp://localhost/wfd1.0"
+        ));
+        assert!(looks_like_rtsp_start(
+            b"TIME_OFFSET rtsp://localhost/wfd1.0"
+        ));
+        assert!(!looks_like_rtsp_start(&[0x80, 0x21, 0x00, 0x01]));
+        assert!(!looks_like_rtsp_start(&[0x47, 0x40, 0x00, 0x10]));
+
+        let mut reader = RtspReader::new();
+        reader.feed(&[0x80, 0x21, 0x00, 0x01, 0xde, 0xad, 0xbe, 0xef]);
+        let err = reader
+            .next_item()
+            .expect_err("non-$ binary garbage must not wedge RtspReader");
         assert!(matches!(err, WfdError::Closed));
         assert!(err.is_recoverable());
     }
