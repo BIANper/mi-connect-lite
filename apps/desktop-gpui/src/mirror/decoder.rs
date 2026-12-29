@@ -28,7 +28,7 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use gpui::{Size, size};
 use mc_core::camera::CameraCropRect;
 use mc_mirror::ts_demux::{VideoAccessUnit, VideoCodec};
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
@@ -262,18 +262,18 @@ impl Decoder {
     }
 
     /// Like [`Self::spawn`], but additionally enables direct GPU presentation
-    /// into the video overlay window whose HWND is stored in `overlay_hwnd`
-    /// (0 until the view has created it). When the D3D11 VideoProcessor path
-    /// is available the worker presents NV12 → BGRA straight to that window's
-    /// DXGI swapchain; [`Frame::external`] is then set and `bgra` stays empty.
-    /// Any failure falls back to the ordinary CPU frame path.
+    /// into a DirectComposition swapchain published via `video_surface`. When
+    /// the D3D11 VideoProcessor path is available and the view has enabled
+    /// window composition, the worker presents NV12 → BGRA straight to that
+    /// swapchain; [`Frame::external`] is then set and `bgra` stays empty. Any
+    /// failure falls back to the ordinary CPU frame path.
     pub fn spawn_external(
         width: u32,
         height: u32,
         fit: (u32, u32),
         on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
-        overlay_hwnd: Arc<AtomicIsize>,
+        video_surface: Arc<super::overlay::CompositionVideoTarget>,
         video_size: Arc<Mutex<Size<u32>>>,
     ) -> Self {
         Self::spawn_with_overlay(
@@ -282,7 +282,7 @@ impl Decoder {
             fit,
             on_frame,
             on_error,
-            Some(overlay_hwnd),
+            Some(video_surface),
             video_size,
         )
     }
@@ -293,7 +293,7 @@ impl Decoder {
         fit: (u32, u32),
         on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
-        overlay_hwnd: Option<Arc<AtomicIsize>>,
+        video_surface: Option<Arc<super::overlay::CompositionVideoTarget>>,
         video_size: Arc<Mutex<Size<u32>>>,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(DECODER_QUEUE_CAPACITY);
@@ -313,7 +313,7 @@ impl Decoder {
                     stop: worker_stop,
                     on_frame,
                     on_error,
-                    overlay_hwnd,
+                    video_surface,
                     video_size,
                 })
             })
@@ -444,7 +444,7 @@ struct RunContext {
     stop: Arc<AtomicBool>,
     on_frame: Arc<dyn Fn(Frame) + Send + Sync>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
-    overlay_hwnd: Option<Arc<AtomicIsize>>,
+    video_surface: Option<Arc<super::overlay::CompositionVideoTarget>>,
     video_size: Arc<Mutex<Size<u32>>>,
 }
 
@@ -459,7 +459,7 @@ fn run(context: RunContext) {
         stop,
         on_frame,
         on_error,
-        overlay_hwnd,
+        video_surface,
         video_size,
     } = context;
     unsafe {
@@ -506,7 +506,7 @@ fn run(context: RunContext) {
             if need_new {
                 decoder = None;
                 color_info = None;
-                match MfVideoDecoder::new(au.codec, width, height, overlay_hwnd.is_some()) {
+                match MfVideoDecoder::new(au.codec, width, height, video_surface.is_some()) {
                     Ok(created) => {
                         decoder = Some((au.codec, created));
                     }
@@ -584,13 +584,10 @@ fn run(context: RunContext) {
                     }
                     DecodedPicture::Gpu(picture) => {
                         let started = Instant::now();
-                        let hwnd = overlay_hwnd
-                            .as_ref()
-                            .map_or(0, |hwnd| hwnd.load(Ordering::Relaxed));
                         // The view's fit box follows the phone's reported visible
                         // extent (video_size). Crop the coded frame to that same
-                        // rectangle so the overlay aspect matches the CPU path's
-                        // scaled_visible_extent crop.
+                        // rectangle so the composition aspect matches the CPU
+                        // path's scaled_visible_extent crop.
                         let (crop_w, crop_h) = video_size
                             .lock()
                             .ok()
@@ -602,17 +599,19 @@ fn run(context: RunContext) {
                                     && *h <= picture.visible_h
                             })
                             .unwrap_or((picture.visible_w, picture.visible_h));
-                        // Zero-copy: NV12 → BGRA (VideoProcessor) → swapchain.
+                        // Zero-copy: NV12 → BGRA (VideoProcessor) → DirectComposition swapchain.
                         // No readback, no CPU conversion, no GPUI atlas upload.
                         if pixels::is_identity(transform)
-                            && active.present_overlay(
-                                &picture.texture,
-                                picture.subresource,
-                                crop_w,
-                                crop_h,
-                                hwnd,
-                                color,
-                            )
+                            && video_surface.as_ref().is_some_and(|target| {
+                                active.present_composition(
+                                    &picture.texture,
+                                    picture.subresource,
+                                    crop_w,
+                                    crop_h,
+                                    target,
+                                    color,
+                                )
+                            })
                         {
                             super::diag::record_convert(started.elapsed());
                             super::diag::record_decoded();
@@ -1875,17 +1874,19 @@ impl GpuDecode {
     /// and presents it straight into the overlay window's swapchain. Returns
     /// `false` when the caller should fall back to the CPU frame path (no
     /// overlay window yet, unsupported colour matrix, or any D3D failure).
-    unsafe fn present_overlay(
+    unsafe fn present_composition(
         &mut self,
         texture: &ID3D11Texture2D,
         subresource: u32,
         visible_w: u32,
         visible_h: u32,
-        hwnd: isize,
+        target: &Arc<super::overlay::CompositionVideoTarget>,
         color: ColorInfo,
     ) -> bool {
         unsafe {
-            if hwnd == 0 || !matches!(color.matrix, ColorMatrix::Bt601 | ColorMatrix::Bt709) {
+            if !target.is_enabled()
+                || !matches!(color.matrix, ColorMatrix::Bt601 | ColorMatrix::Bt709)
+            {
                 return false;
             }
             let Some(video_device) = self.video_device.clone() else {
@@ -1894,18 +1895,16 @@ impl GpuDecode {
             let Some(video_context) = self.video_context.clone() else {
                 return false;
             };
-            if self
-                .overlay
-                .as_ref()
-                .is_some_and(|presenter| presenter.hwnd != hwnd)
-            {
-                self.overlay = None;
-            }
             if self.overlay.is_none() {
-                match OverlayPresenter::new(&self.device, &video_device, &video_context, hwnd) {
+                match OverlayPresenter::new(
+                    &self.device,
+                    &video_device,
+                    &video_context,
+                    Arc::clone(target),
+                ) {
                     Ok(presenter) => self.overlay = Some(presenter),
                     Err(error) => {
-                        eprintln!("<- overlay presenter: {}", describe(&error));
+                        eprintln!("<- composition presenter: {}", describe(&error));
                         return false;
                     }
                 }
@@ -1916,7 +1915,7 @@ impl GpuDecode {
             match presenter.present(texture, subresource, visible_w, visible_h, color) {
                 Ok(()) => true,
                 Err(error) => {
-                    eprintln!("<- overlay present: {}", describe(&error));
+                    eprintln!("<- composition present: {}", describe(&error));
                     self.overlay = None;
                     false
                 }
@@ -1952,9 +1951,9 @@ struct ProcessorGeometry {
 }
 
 /// GPU presentation path: NV12 → BGRA (scale + colour matrix) straight into
-/// the overlay window's DXGI swapchain, on the decoder's D3D11 device.
+/// a DirectComposition DXGI swapchain on the decoder's D3D11 device.
 struct OverlayPresenter {
-    hwnd: isize,
+    target: Arc<super::overlay::CompositionVideoTarget>,
     swapchain: IDXGISwapChain1,
     width: u32,
     height: u32,
@@ -1963,15 +1962,21 @@ struct OverlayPresenter {
     state: Option<ProcessorState>,
 }
 
+impl Drop for OverlayPresenter {
+    fn drop(&mut self) {
+        self.target.clear_swapchain();
+    }
+}
+
 impl OverlayPresenter {
     unsafe fn new(
         device: &ID3D11Device,
         video_device: &ID3D11VideoDevice,
         video_context: &ID3D11VideoContext,
-        hwnd: isize,
+        target: Arc<super::overlay::CompositionVideoTarget>,
     ) -> Result<Self> {
         unsafe {
-            let Some((width, height)) = super::overlay::client_size(hwnd) else {
+            let Some((width, height)) = target.size() else {
                 return Err(windows::core::Error::from(HRESULT(0x8007_0057_u32 as i32)));
             };
             let dxgi_device: IDXGIDevice = device.cast()?;
@@ -1993,15 +1998,10 @@ impl OverlayPresenter {
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 Flags: 0,
             };
-            let swapchain = factory.CreateSwapChainForHwnd(
-                device,
-                HWND(hwnd as *mut core::ffi::c_void),
-                &desc,
-                None,
-                None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>,
-            )?;
+            let swapchain = factory.CreateSwapChainForComposition(device, &desc, None)?;
+            target.publish_swapchain(swapchain.clone());
             Ok(Self {
-                hwnd,
+                target,
                 swapchain,
                 width,
                 height,
@@ -2116,7 +2116,7 @@ impl OverlayPresenter {
         color: ColorInfo,
     ) -> Result<()> {
         unsafe {
-            let Some((width, height)) = super::overlay::client_size(self.hwnd) else {
+            let Some((width, height)) = self.target.size() else {
                 return Err(windows::core::Error::from(HRESULT(0x8007_0057_u32 as i32)));
             };
             if width != self.width || height != self.height {
@@ -2375,22 +2375,22 @@ impl MfVideoDecoder {
         }
     }
 
-    /// Zero-copy hand-off: present the decoded GPU texture to the overlay
-    /// window via the D3D11 VideoProcessor. Returns false to use the CPU path.
-    unsafe fn present_overlay(
+    /// Zero-copy hand-off: present the decoded GPU texture to the DirectComposition
+    /// swapchain via the D3D11 VideoProcessor. Returns false to use the CPU path.
+    unsafe fn present_composition(
         &mut self,
         texture: &ID3D11Texture2D,
         subresource: u32,
         visible_w: u32,
         visible_h: u32,
-        hwnd: isize,
+        target: &Arc<super::overlay::CompositionVideoTarget>,
         color: ColorInfo,
     ) -> bool {
         unsafe {
             let Some(gpu) = self.gpu.as_mut() else {
                 return false;
             };
-            gpu.present_overlay(texture, subresource, visible_w, visible_h, hwnd, color)
+            gpu.present_composition(texture, subresource, visible_w, visible_h, target, color)
         }
     }
 

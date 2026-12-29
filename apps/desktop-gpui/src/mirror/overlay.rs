@@ -1,270 +1,315 @@
-//! A click-through, non-activating popup window that sits over the video
-//! rectangle of a GPUI mirror window.
+//! In-window DirectComposition zero-copy video surface hosted inside
+//! `gpui-fast`'s native window composition tree.
 //!
-//! The decoder's own D3D11 device presents NV12 → BGRA (VideoProcessor) to an
-//! IDXGISwapChain created for this HWND; GPUI never sees the video pixels and
-//! the CPU does no readback or `UpdateSubresource` upload. The popup is owned
-//! by the GPUI window (so it follows show/minimize/destroy) and is created on
-//! the GPUI UI thread so `WM_NCHITTEST → HTTRANSPARENT` passes all mouse input
-//! straight through to the GPUI window below.
+//! Instead of floating a separate `WS_POPUP` HWND above the mirror window (which
+//! required `SetWindowRgn` hole-punching and intercepted `WM_POINTER*`
+//! multi-touch contacts in DWM), the decoder creates a composition swapchain
+//! (`IDXGIFactory2::CreateSwapChainForComposition`) and binds it directly onto
+//! a `gpui-fast` `WindowCompositionSurface` visual. GPUI's built-in
+//! `overlay_surface` composites floating UI (lock card, tooltips, reconnect
+//! banner) cleanly above the video with full alpha, rounded corners, and zero
+//! input interference.
 
-use std::sync::Once;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, HTTRANSPARENT, MA_NOACTIVATE, RegisterClassW,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_ERASEBKGND,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use gpui::{
+    AnyElement, App, Bounds, CompositionSurfaceId, DevicePixels, Element, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Pixels, Window, WindowCompositionSurface,
 };
-use windows::core::{PCWSTR, w};
+use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
+use windows::core::{IUnknown, Interface};
+use windows_core_gpui::Interface as _;
 
-const CLASS_NAME: PCWSTR = w!("MclMirrorOverlay");
+/// Free-threaded DXGI swapchain wrapper shared between the decoder thread
+/// (which calls `ResizeBuffers` / `Present`) and the UI thread (which passes
+/// the COM pointer to `IDCompositionVisual::SetContent` once per generation).
+struct SendSwapChain(IDXGISwapChain1);
 
-unsafe extern "system" fn overlay_wnd_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match message {
-        // Let the GPUI window underneath receive every mouse event.
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_ERASEBKGND => LRESULT(1),
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-    }
+// SAFETY: `IDXGISwapChain1` is a free-threaded COM object. The UI thread only
+// hands the interface pointer to `IDCompositionVisual::SetContent` (which
+// AddRefs it for DWM), while rendering/resizing stay serialized on the decoder
+// thread.
+unsafe impl Send for SendSwapChain {}
+unsafe impl Sync for SendSwapChain {}
+
+/// Shared coordination slot between [`super::decoder::Decoder`] and
+/// [`MirrorCompositionHost`].
+#[derive(Default)]
+pub struct CompositionVideoTarget {
+    enabled: AtomicBool,
+    size: Mutex<(u32, u32)>,
+    swapchain: Mutex<Option<(u64, SendSwapChain)>>,
+    next_gen: AtomicU64,
 }
 
-fn ensure_class() {
-    static REGISTER: Once = Once::new();
-    REGISTER.call_once(|| unsafe {
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(overlay_wnd_proc),
-            hInstance: instance.into(),
-            lpszClassName: CLASS_NAME,
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-    });
-}
+impl CompositionVideoTarget {
+    /// Creates an inactive composition target (falls back to CPU frames until
+    /// a real GPUI window enables composition).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Creates a hidden click-through popup owned by `owner_hwnd`. Must be called
-/// on the same thread as the owner window (the GPUI UI thread).
-pub fn create_overlay_window(owner_hwnd: isize) -> Option<isize> {
-    if owner_hwnd == 0 {
-        return None;
+    /// Marks whether a live DirectComposition visual is ready to receive frames.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
     }
-    ensure_class();
-    unsafe {
-        let owner = HWND(owner_hwnd as *mut core::ffi::c_void);
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            CLASS_NAME,
-            w!(""),
-            WS_POPUP,
-            0,
-            0,
-            16,
-            16,
-            Some(owner),
-            None,
-            None,
-            None,
-        )
-        .ok()?;
-        Some(hwnd.0 as isize)
-    }
-}
 
-/// Moves/resizes the overlay (screen coordinates) without activating it.
-pub fn place_overlay_window(hwnd: isize, x: i32, y: i32, width: u32, height: u32) {
-    if hwnd == 0 || width == 0 || height == 0 {
-        return;
+    /// Whether the view has enabled in-window DirectComposition presentation.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
     }
-    unsafe {
-        let _ = SetWindowPos(
-            HWND(hwnd as *mut core::ffi::c_void),
-            None,
-            x,
-            y,
-            width as i32,
-            height as i32,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        );
-    }
-}
 
-/// Shows/hides the overlay without activating it.
-pub fn set_overlay_visible(hwnd: isize, visible: bool) {
-    if hwnd == 0 {
-        return;
-    }
-    unsafe {
-        let _ = ShowWindow(
-            HWND(hwnd as *mut core::ffi::c_void),
-            if visible { SW_SHOWNA } else { SW_HIDE },
-        );
-    }
-}
-
-/// Offset of a window's client area from the screen origin.
-pub fn client_origin_on_screen(hwnd: isize) -> Option<(i32, i32)> {
-    if hwnd == 0 {
-        return None;
-    }
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
-    unsafe {
-        let mut point = POINT { x: 0, y: 0 };
-        if ClientToScreen(HWND(hwnd as *mut core::ffi::c_void), &mut point).as_bool() {
-            Some((point.x, point.y))
-        } else {
-            None
+    /// Updates the target swapchain size in physical pixels.
+    pub fn set_size(&self, width: u32, height: u32) {
+        if let Ok(mut guard) = self.size.lock() {
+            *guard = (width, height);
         }
     }
-}
 
-/// Current client-area size of a window (the overlay swapchain must match it).
-pub fn client_size(hwnd: isize) -> Option<(u32, u32)> {
-    if hwnd == 0 {
-        return None;
+    /// Returns the non-empty physical swapchain size, if ready.
+    #[must_use]
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let (w, h) = *self.size.lock().ok()?;
+        (w > 0 && h > 0).then_some((w, h))
     }
-    unsafe {
-        let mut rect = RECT::default();
-        if GetClientRect(HWND(hwnd as *mut core::ffi::c_void), &mut rect).is_ok() {
-            let width = (rect.right - rect.left).max(1) as u32;
-            let height = (rect.bottom - rect.top).max(1) as u32;
-            Some((width, height))
-        } else {
-            None
+
+    /// Publishes a newly created composition swapchain for the UI thread to bind.
+    pub fn publish_swapchain(&self, swapchain: IDXGISwapChain1) -> u64 {
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut guard) = self.swapchain.lock() {
+            *guard = Some((generation, SendSwapChain(swapchain)));
+        }
+        generation
+    }
+
+    /// Clears the published swapchain when the decoder stops or resets.
+    pub fn clear_swapchain(&self) {
+        if let Ok(mut guard) = self.swapchain.lock() {
+            *guard = None;
         }
     }
+
+    /// Clones the latest published swapchain and its generation counter.
+    #[must_use]
+    pub fn latest_swapchain(&self) -> Option<(u64, IDXGISwapChain1)> {
+        self.swapchain
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|(generation, chain)| (*generation, chain.0.clone()))
+    }
 }
 
-/// Portions of the GPU popup covered by the lock card and tooltip.
-/// Coordinates are relative to the popup, in physical pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct OverlayClip {
-    width: i32,
-    height: i32,
-    cuts: [Option<[i32; 4]>; 2],
+/// UI-thread host for a mirror window's DirectComposition video visual.
+pub(super) struct MirrorCompositionHost {
+    surface: WindowCompositionSurface,
+    overlay_surface: CompositionSurfaceId,
+    bound_gen: Rc<Cell<u64>>,
+    last_bounds: Rc<Cell<Option<Bounds<DevicePixels>>>>,
+    last_visible: Cell<Option<bool>>,
 }
 
-impl OverlayClip {
-    pub(super) fn new(
-        target: gpui::Bounds<gpui::Pixels>,
-        covers: [Option<gpui::Bounds<gpui::Pixels>>; 2],
-        scale: f32,
-    ) -> Option<Self> {
-        if covers == [None, None] {
-            return None;
-        }
-        // Match the separate origin/extent rounding in place_overlay_window.
-        let x = (f32::from(target.left()) * scale).round();
-        let y = (f32::from(target.top()) * scale).round();
-        let width = (f32::from(target.size.width) * scale).round() as i32;
-        let height = (f32::from(target.size.height) * scale).round() as i32;
-        let cuts = covers.map(|cover| {
-            let rect = cover?;
-            let left = ((f32::from(rect.left()) * scale).floor() - x) as i32;
-            let top = ((f32::from(rect.top()) * scale).floor() - y) as i32;
-            let right = ((f32::from(rect.right()) * scale).ceil() - x) as i32;
-            let bottom = ((f32::from(rect.bottom()) * scale).ceil() - y) as i32;
-            (left.max(0) < right.min(width) && top.max(0) < bottom.min(height))
-                .then_some([left, top, right, bottom])
-        });
-        (cuts != [None, None]).then_some(Self {
-            width,
-            height,
-            cuts,
+impl MirrorCompositionHost {
+    /// Enables `gpui-fast` window composition on `window` and creates a native
+    /// DirectComposition visual placed between the GPUI base and overlay layers.
+    ///
+    /// Returns `None` in headless tests or when DirectComposition is unavailable,
+    /// leaving the mirror on the CPU `RenderImage` path.
+    pub(super) fn try_new(window: &Window) -> Option<Self> {
+        let composition = window.enable_window_composition().ok()?;
+        let surface = composition.create_native_surface().ok()?;
+        let overlay_surface = composition.overlay_surface();
+        let platform = surface.platform_surface().ok()?;
+        // Probe once that this backend hands out a Windows DirectComposition visual.
+        let handle = platform.platform_handle().ok()?;
+        let visual = downcast_visual(&handle)?;
+        drop(visual);
+
+        let bound_gen = Rc::new(Cell::new(0_u64));
+        let last_bounds = Rc::new(Cell::new(None));
+        let bound_gen_cb = Rc::clone(&bound_gen);
+        let last_bounds_cb = Rc::clone(&last_bounds);
+        let _ = platform.set_compositor_recreated_callback(Rc::new(move |_| {
+            bound_gen_cb.set(0);
+            last_bounds_cb.set(None);
+            Ok(())
+        }));
+        let _ = platform.set_visible(false);
+
+        Some(Self {
+            surface,
+            overlay_surface,
+            bound_gen,
+            last_bounds,
+            last_visible: Cell::new(Some(false)),
         })
     }
 
-    fn region(self) -> Option<windows::Win32::Graphics::Gdi::HRGN> {
-        use windows::Win32::Graphics::Gdi::{
-            CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR,
+    /// The GPUI composition surface rendered above the native video visual.
+    pub(super) fn overlay_surface(&self) -> CompositionSurfaceId {
+        self.overlay_surface
+    }
+
+    /// Forces the next frame to rebind the swapchain (used after reconnect).
+    pub(super) fn reset_binding(&self) {
+        self.bound_gen.set(0);
+        self.last_bounds.set(None);
+        if let Ok(platform) = self.surface.platform_surface() {
+            let _ = platform.set_visible(false);
+        }
+        self.last_visible.set(Some(false));
+    }
+
+    /// Synchronizes swapchain binding, visual bounds, and visibility.
+    pub(super) fn sync(
+        &self,
+        target: &CompositionVideoTarget,
+        bounds: Bounds<DevicePixels>,
+        visible: bool,
+    ) {
+        let Ok(platform) = self.surface.platform_surface() else {
+            return;
         };
-        // SAFETY: GDI receives owned regions. Only the output may escape,
-        // and the caller must release it if Windows does not take ownership.
-        unsafe {
-            let video = CreateRectRgn(0, 0, self.width, self.height);
-            if video.is_invalid() {
-                return None;
-            }
-            for [left, top, right, bottom] in self.cuts.into_iter().flatten() {
-                let cut = CreateRectRgn(left, top, right, bottom);
-                if cut.is_invalid() {
-                    let _ = DeleteObject(video.into());
-                    return None;
-                }
-                let result = CombineRgn(Some(video), Some(video), Some(cut), RGN_DIFF);
-                let _ = DeleteObject(cut.into());
-                if result == RGN_ERROR {
-                    let _ = DeleteObject(video.into());
-                    return None;
-                }
-            }
-            Some(video)
+
+        if visible
+            && let Some((generation, swapchain)) = target.latest_swapchain()
+            && self.bound_gen.get() != generation
+            && bind_swapchain(platform, &swapchain)
+        {
+            self.bound_gen.set(generation);
+            // Force `set_bounds` below to run and commit the DComp device.
+            self.last_bounds.set(None);
+        }
+
+        if self.last_bounds.get() != Some(bounds) && platform.set_bounds(bounds).is_ok() {
+            self.last_bounds.set(Some(bounds));
+        }
+
+        let show = visible && self.bound_gen.get() != 0;
+        if self.last_visible.get() != Some(show) && platform.set_visible(show).is_ok() {
+            self.last_visible.set(Some(show));
         }
     }
 }
 
-/// Apply a temporary hole without moving the swapchain or changing hit testing.
-pub(super) fn apply_clip(hwnd: isize, clip: Option<OverlayClip>) -> bool {
-    use windows::Win32::Graphics::Gdi::{DeleteObject, SetWindowRgn};
-    if hwnd == 0 {
-        return false;
+fn downcast_visual(handle: &Box<dyn std::any::Any>) -> Option<IDCompositionVisual> {
+    let unknown = handle.downcast_ref::<windows_core_gpui::IUnknown>()?;
+    let raw = unknown.as_raw();
+    if raw.is_null() {
+        return None;
     }
-    let region = if let Some(clip) = clip {
-        let Some(region) = clip.region() else {
-            return false;
-        };
-        Some(region)
-    } else {
-        None
-    };
-    // SAFETY: only called on the UI thread for the live overlay. A successful
-    // SetWindowRgn transfers the HRGN to Windows; NULL restores the full popup.
+    // SAFETY: `unknown` holds a live COM reference for the duration of this
+    // borrow, and `.cast::<IDCompositionVisual>()` invokes QueryInterface + AddRef
+    // into our `windows` crate's owned COM smart pointer.
     unsafe {
-        if SetWindowRgn(HWND(hwnd as *mut core::ffi::c_void), region, true) != 0 {
-            return true;
-        }
-        if let Some(region) = region {
-            let _ = DeleteObject(region.into());
-        }
+        let borrowed = IUnknown::from_raw_borrowed(&raw)?;
+        borrowed.cast::<IDCompositionVisual>().ok()
     }
-    false
+}
+
+fn bind_swapchain(
+    platform: &dyn gpui::PlatformSurfaceAttachment,
+    swapchain: &IDXGISwapChain1,
+) -> bool {
+    let Ok(handle) = platform.platform_handle() else {
+        return false;
+    };
+    let Some(visual) = downcast_visual(&handle) else {
+        return false;
+    };
+    unsafe { visual.SetContent(swapchain).is_ok() }
+}
+
+/// Wraps a floating GPUI element so it paints onto `overlay_surface` above the
+/// DirectComposition video visual when composition is active.
+pub(super) fn on_overlay_surface(
+    surface: Option<CompositionSurfaceId>,
+    child: AnyElement,
+) -> AnyElement {
+    match surface {
+        Some(surface) => CompositionOverlayElement { surface, child }.into_any_element(),
+        None => child,
+    }
+}
+
+struct CompositionOverlayElement {
+    surface: CompositionSurfaceId,
+    child: AnyElement,
+}
+
+impl Element for CompositionOverlayElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let _ = window.with_composition_surface(self.surface, |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = window.with_composition_surface(self.surface, |window| {
+            self.child.paint(window, cx);
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Bounds, point, px, size};
-    use windows::Win32::Graphics::Gdi::{DeleteObject, PtInRegion};
 
     #[test]
-    fn lock_card_and_tooltip_exclude_only_intersecting_physical_pixels() {
-        let target = Bounds::new(point(px(12.), px(20.)), size(px(300.), px(600.)));
-        let card = Bounds::new(point(px(0.), px(0.)), size(px(340.), px(80.)));
-        let tip = Bounds::new(point(px(270.), px(100.)), size(px(120.), px(30.)));
-        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            let clip = OverlayClip::new(target, [Some(card), Some(tip)], scale).unwrap();
-            let region = clip.region().unwrap();
-            // Exercise real Windows GDI without opening a desktop window.
-            let under_card = unsafe { PtInRegion(region, 12, (59. * scale) as i32) }.as_bool();
-            let below_card = unsafe { PtInRegion(region, 12, (60. * scale) as i32) }.as_bool();
-            let inside = unsafe { PtInRegion(region, (270. * scale) as i32, (90. * scale) as i32) }
-                .as_bool();
-            let beside = unsafe { PtInRegion(region, (250. * scale) as i32, (90. * scale) as i32) }
-                .as_bool();
-            let below = unsafe { PtInRegion(region, (270. * scale) as i32, (120. * scale) as i32) }
-                .as_bool();
-            let _ = unsafe { DeleteObject(region.into()) };
-            assert!(!under_card && below_card && !inside && beside && below);
-        }
-        let outside = Bounds::new(point(px(312.), px(100.)), tip.size);
-        assert!(OverlayClip::new(target, [None, Some(outside)], 1.5).is_none());
+    fn composition_target_tracks_enablement_and_size() {
+        let target = CompositionVideoTarget::new();
+        assert!(!target.is_enabled());
+        assert_eq!(target.size(), None);
+        target.set_enabled(true);
+        assert!(target.is_enabled());
+        target.set_size(0, 400);
+        assert_eq!(target.size(), None);
+        target.set_size(600, 1200);
+        assert_eq!(target.size(), Some((600, 1200)));
+        assert!(target.latest_swapchain().is_none());
     }
 }

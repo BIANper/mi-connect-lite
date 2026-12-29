@@ -4,12 +4,12 @@
 
 mod chrome;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
@@ -291,7 +291,6 @@ struct DragOutNotice {
 }
 
 /// Owner handle and the last on-screen video rectangle in physical pixels.
-type OverlayRect = (isize, i32, i32, u32, u32);
 type Reconnect = Box<dyn Fn(&App, Size<u32>, f32) -> Option<(MirrorLink, SessionOwner)>>;
 
 /// The mirror window's root view.
@@ -389,11 +388,10 @@ pub struct MirrorView {
     /// Written by tooltip prepaint, before the root canvas is painted.
     tooltip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     trust_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    overlay_clip: Rc<Cell<Option<super::overlay::OverlayClip>>>,
-    /// Last overlay geometry passed to `SetWindowPos`, avoiding per-frame churn.
-    last_overlay_rect: Rc<Cell<Option<OverlayRect>>>,
-    /// Last overlay visibility passed to `ShowWindow`, avoiding per-frame churn.
-    last_overlay_visible: Rc<Cell<Option<(isize, bool)>>>,
+    /// In-window DirectComposition host binding the decoder's zero-copy swapchain.
+    composition_host: Rc<RefCell<Option<super::overlay::MirrorCompositionHost>>>,
+    /// Ensures we only probe DirectComposition once per window lifetime.
+    composition_attempted: Rc<Cell<bool>>,
     /// Shared geometry read by the Windows `WM_POINTER*` direct-touch subclass.
     touch_geom: Arc<Mutex<super::touch::MirrorTouchGeometry>>,
     /// Mirror HWND on which the direct-touch subclass was installed.
@@ -529,9 +527,8 @@ impl MirrorView {
             hevc_warning_dismissed: false,
             tooltip_bounds: Rc::default(),
             trust_bounds: Rc::default(),
-            overlay_clip: Rc::default(),
-            last_overlay_rect: Rc::new(Cell::new(None)),
-            last_overlay_visible: Rc::new(Cell::new(None)),
+            composition_host: Rc::new(RefCell::new(None)),
+            composition_attempted: Rc::new(Cell::new(false)),
             touch_geom: Arc::default(),
             touch_hook_hwnd: Rc::new(Cell::new(0)),
             touch_active: Arc::default(),
@@ -656,10 +653,20 @@ impl MirrorView {
             cx.notify();
             return;
         };
-        // The popup belongs to the window. Only the new decoder may present to it.
-        let hwnd = self.link.overlay_hwnd.swap(0, Ordering::Relaxed);
+        // Hand the active DirectComposition enablement and size over to the new
+        // decoder and reset our bound swapchain generation so it binds cleanly.
+        let enabled = self.link.video_surface.is_enabled();
+        let size_px = self.link.video_surface.size();
+        self.link.video_surface.set_enabled(false);
+        self.link.video_surface.clear_swapchain();
+        if let Some(host) = self.composition_host.borrow().as_ref() {
+            host.reset_binding();
+        }
         self.owner = Some(owner);
-        link.overlay_hwnd.store(hwnd, Ordering::Relaxed);
+        link.video_surface.set_enabled(enabled);
+        if let Some((w, h)) = size_px {
+            link.video_surface.set_size(w, h);
+        }
         self.link = link;
         self.phase = Phase::Connecting;
         self.video = size(0, 0);
@@ -905,6 +912,15 @@ impl MirrorView {
             .on_children_prepainted(move |bounds, _, _| slot.set(bounds.first().copied()))
             .child(card)
             .into_any_element()
+    }
+
+    /// GPUI overlay composition surface rendered above the DirectComposition
+    /// video visual, if composition is active on this window.
+    pub(super) fn overlay_surface(&self) -> Option<gpui::CompositionSurfaceId> {
+        self.composition_host
+            .borrow()
+            .as_ref()
+            .map(super::overlay::MirrorCompositionHost::overlay_surface)
     }
 
     fn set_notice(&mut self, msg: String) {
@@ -2192,8 +2208,8 @@ impl Render for MirrorView {
         let painted = Rc::clone(&self.painted);
         let painted_seq = Rc::clone(&self.painted_seq);
         let link = self.link.clone();
-        let last_overlay_rect = Rc::clone(&self.last_overlay_rect);
-        let last_overlay_visible = Rc::clone(&self.last_overlay_visible);
+        let composition_host = Rc::clone(&self.composition_host);
+        let composition_attempted = Rc::clone(&self.composition_attempted);
         let touch_geom = Arc::clone(&self.touch_geom);
         let touch_hook_hwnd = Rc::clone(&self.touch_hook_hwnd);
         let touch_active = Arc::clone(&self.touch_active);
@@ -2205,10 +2221,6 @@ impl Render for MirrorView {
 
         let clear_hint = self.tooltip_bounds.clone();
         let clear_card = self.trust_bounds.clone();
-        let card = self.trust_bounds.clone();
-        let hint = self.tooltip_bounds.clone();
-        let clip = self.overlay_clip.clone();
-        let popup = self.last_overlay_rect.clone();
         let picture = canvas(
             move |bounds, window, _cx| {
                 // The root prepaints before GPUI lays out the current frame's tooltip.
@@ -2256,12 +2268,11 @@ impl Render for MirrorView {
                         resize_flag_prepaint.set(true);
                     }
                 }
-                // Keep the click-through D3D11 overlay (owned by this window)
-                // over the video target rectangle. It is only visible while
-                // the decoder is presenting frames directly to its swapchain;
-                // CPU-atlas frames keep using paint_image below.
+                // Bind direct multi-touch on the mirror HWND and synchronize
+                // the in-window DirectComposition visual for zero-copy GPU
+                // video frames (falling back to CPU atlas frames when
+                // composition is unavailable, e.g. headless tests).
                 let fit = fit_cell.get();
-                let overlay_hwnd = link.overlay_hwnd.load(Ordering::Relaxed);
                 if fit.w > 0.0 && fit.h > 0.0 {
                     let owner = HasWindowHandle::window_handle(window)
                         .ok()
@@ -2270,60 +2281,40 @@ impl Render for MirrorView {
                             _ => 0,
                         })
                         .unwrap_or(0);
-                    if owner != 0 {
-                        if touch_hook_hwnd.get() != owner {
-                            touch_hook_hwnd.set(owner);
-                            super::touch::install_mirror_touch(
-                                owner,
-                                Arc::clone(&touch_geom),
-                                link.clone(),
-                                Arc::clone(&touch_active),
-                                Arc::clone(&touch_last_up),
-                            );
-                        }
-                        let hwnd = if overlay_hwnd == 0 {
-                            match super::overlay::create_overlay_window(owner) {
-                                Some(hwnd) => {
-                                    link.overlay_hwnd.store(hwnd, Ordering::Relaxed);
-                                    hwnd
-                                }
-                                None => 0,
-                            }
-                        } else {
-                            overlay_hwnd
-                        };
-                        if hwnd != 0 {
-                            let scale = window.scale_factor();
-                            if let Some((client_x, client_y)) =
-                                super::overlay::client_origin_on_screen(owner)
-                            {
-                                let x = client_x
-                                    + (f32::from(bounds.origin.x + px(fit.x)) * scale).round()
-                                        as i32;
-                                let y = client_y
-                                    + (f32::from(bounds.origin.y + px(fit.y)) * scale).round()
-                                        as i32;
-                                let width = (fit.w * scale).round().max(1.0) as u32;
-                                let height = (fit.h * scale).round().max(1.0) as u32;
-                                let next_rect = (hwnd, x, y, width, height);
-                                if last_overlay_rect.get() != Some(next_rect) {
-                                    super::overlay::place_overlay_window(hwnd, x, y, width, height);
-                                    last_overlay_rect.set(Some(next_rect));
-                                }
-                                let next_visible = (hwnd, frame_external);
-                                if last_overlay_visible.get() != Some(next_visible) {
-                                    super::overlay::set_overlay_visible(hwnd, frame_external);
-                                    last_overlay_visible.set(Some(next_visible));
-                                }
-                            }
+                    if owner != 0 && touch_hook_hwnd.get() != owner {
+                        touch_hook_hwnd.set(owner);
+                        super::touch::install_mirror_touch(
+                            owner,
+                            Arc::clone(&touch_geom),
+                            link.clone(),
+                            Arc::clone(&touch_active),
+                            Arc::clone(&touch_last_up),
+                        );
+                    }
+                    if !composition_attempted.get() {
+                        composition_attempted.set(true);
+                        if let Some(host) = super::overlay::MirrorCompositionHost::try_new(window) {
+                            link.video_surface.set_enabled(true);
+                            *composition_host.borrow_mut() = Some(host);
                         }
                     }
-                } else if overlay_hwnd != 0 {
-                    let next_visible = (overlay_hwnd, false);
-                    if last_overlay_visible.get() != Some(next_visible) {
-                        super::overlay::set_overlay_visible(overlay_hwnd, false);
-                        last_overlay_visible.set(Some(next_visible));
+                    let x = (f32::from(bounds.origin.x + px(fit.x)) * scale).round() as i32;
+                    let y = (f32::from(bounds.origin.y + px(fit.y)) * scale).round() as i32;
+                    let width = (fit.w * scale).round().max(1.0) as u32;
+                    let height = (fit.h * scale).round().max(1.0) as u32;
+                    link.video_surface.set_size(width, height);
+                    if let Some(host) = composition_host.borrow().as_ref() {
+                        let device_bounds = Bounds::new(
+                            point(gpui::DevicePixels(x), gpui::DevicePixels(y)),
+                            size(
+                                gpui::DevicePixels(width as i32),
+                                gpui::DevicePixels(height as i32),
+                            ),
+                        );
+                        host.sync(&link.video_surface, device_bounds, frame_external);
                     }
+                } else if let Some(host) = composition_host.borrow().as_ref() {
+                    host.sync(&link.video_surface, Bounds::default(), false);
                 }
                 video
             },
@@ -2339,21 +2330,6 @@ impl Render for MirrorView {
                     origin: point(bounds.origin.x + px(fit.x), bounds.origin.y + px(fit.y)),
                     size: size(px(fit.w), px(fit.h)),
                 };
-                // Show GPUI controls through the separate D3D11 popup.
-                if let Some((hwnd, ..)) = popup.get() {
-                    let next = if frame_external {
-                        super::overlay::OverlayClip::new(
-                            target,
-                            [card.get(), hint.get()],
-                            window.scale_factor(),
-                        )
-                    } else {
-                        None
-                    };
-                    if clip.get() != next && super::overlay::apply_clip(hwnd, next) {
-                        clip.set(next);
-                    }
-                }
                 painted_seq.set(frame.seq);
                 super::diag::record_paint(frame.seq);
                 if let Some(image) = frame.image {
@@ -2387,6 +2363,7 @@ impl Render for MirrorView {
             }
         }
 
+        let overlay_surface = self.overlay_surface();
         let p = ui::palette(_window.appearance());
         let overlay: Option<gpui::AnyElement> = if self.shows_overlay(has_frame) {
             let phase = self.phase.clone();
@@ -2434,7 +2411,8 @@ impl Render for MirrorView {
                     cx.listener(|this, _, _, cx| this.reconnect(cx)),
                 )));
             }
-            Some(
+            Some(super::overlay::on_overlay_surface(
+                overlay_surface,
                 div()
                     .debug_selector(|| "mirror-overlay".into())
                     .when(stopped, |layer| layer.bg(rgba(0x101010FF)))
@@ -2447,7 +2425,7 @@ impl Render for MirrorView {
                     .justify_center()
                     .child(column)
                     .into_any_element(),
-            )
+            ))
         } else {
             None
         };
@@ -2506,7 +2484,7 @@ impl Render for MirrorView {
         let trust_bar = (self.trust.locked
             && !self.trust_dismissed
             && !matches!(self.phase, Phase::Stopped(_)))
-        .then(|| self.unlock_card(p, cx));
+        .then(|| super::overlay::on_overlay_surface(overlay_surface, self.unlock_card(p, cx)));
 
         let drag_out_bar: Option<gpui::AnyElement> = self.drag_out_file.as_ref().map(|item| {
             let path = item.saved_path.clone();
@@ -2702,6 +2680,17 @@ impl Render for MirrorView {
                                 event.touch_phase,
                                 f32::from(bounds.size.width),
                             );
+                        }
+                        ScrollDelta::Pages(delta) => {
+                            let lines_x = delta.x * 6.0;
+                            let lines_y = delta.y * 6.0;
+                            if event.modifiers.control && lines_y.abs() > 0.05 {
+                                this.send_pinch_gesture(x, y, lines_y > 0.0);
+                                return;
+                            }
+                            if !this.pressed {
+                                this.queue_wheel_scroll(x, y, lines_x, lines_y);
+                            }
                         }
                     }
                 }),

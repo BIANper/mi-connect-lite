@@ -11,7 +11,7 @@ pub mod picker;
 pub(crate) mod touch;
 pub mod view;
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -171,10 +171,11 @@ pub struct MirrorLink {
     pub set_volume: Arc<dyn Fn(f32) + Send + Sync>,
     /// Opens a standalone app window or app-relay subscreen on this primary mirror session.
     pub open_subscreen: Option<SubscreenOpener>,
-    /// HWND of the click-through video overlay window (0 until the view has
-    /// created it). The decoder creates its DXGI swapchain for this window and
-    /// presents decoded frames there directly, bypassing GPUI's image atlas.
-    pub overlay_hwnd: Arc<AtomicIsize>,
+    /// DirectComposition swapchain slot shared with the decoder. When the view
+    /// enables in-window composition, the decoder presents zero-copy frames into
+    /// a composition swapchain bound to GPUI's visual tree instead of uploading
+    /// CPU textures to the sprite atlas.
+    pub video_surface: Arc<overlay::CompositionVideoTarget>,
 }
 
 impl MirrorLink {
@@ -190,7 +191,7 @@ impl MirrorLink {
             resize: Arc::new(|_size: Size<u32>| {}),
             set_volume: Arc::new(|_vol: f32| {}),
             open_subscreen: None,
-            overlay_hwnd: Arc::new(AtomicIsize::new(0)),
+            video_surface: Arc::new(overlay::CompositionVideoTarget::new()),
         }
     }
 }
@@ -205,7 +206,7 @@ struct MediaPipeline {
     /// the first canvas paint's physical-pixel resize is not dropped.
     fit: Arc<Mutex<Size<u32>>>,
     audio: Arc<audio::AudioPlayer>,
-    overlay_hwnd: Arc<AtomicIsize>,
+    video_surface: Arc<overlay::CompositionVideoTarget>,
 }
 
 impl MediaPipeline {
@@ -217,7 +218,7 @@ impl MediaPipeline {
             decoder: Arc::default(),
             fit: Arc::new(Mutex::new(fit)),
             audio: Arc::new(audio::AudioPlayer::spawn(initial_volume)),
-            overlay_hwnd: Arc::new(AtomicIsize::new(0)),
+            video_surface: Arc::new(overlay::CompositionVideoTarget::new()),
         }
     }
 
@@ -251,7 +252,7 @@ impl MediaPipeline {
             let decoder = Arc::clone(&self.decoder);
             let frame = Arc::clone(&self.frame);
             let fit_box = Arc::clone(&self.fit);
-            let overlay_hwnd = Arc::clone(&self.overlay_hwnd);
+            let video_surface = Arc::clone(&self.video_surface);
             move |event: MirrorStateEvent| {
                 if let MirrorStateEvent::Configured { width, height, .. } = &event
                     && let Ok(mut slot) = decoder.lock()
@@ -273,7 +274,7 @@ impl MediaPipeline {
                                 queue.push(MirrorStateEvent::Stopped { reason: message });
                             }
                         }),
-                        Arc::clone(&overlay_hwnd),
+                        Arc::clone(&video_surface),
                         Arc::clone(&video_size),
                     ));
                 }
@@ -387,7 +388,7 @@ impl SubscreenSession {
             resize: pipeline.resize_fn(),
             set_volume: pipeline.volume_fn(),
             open_subscreen: None,
-            overlay_hwnd: Arc::clone(&pipeline.overlay_hwnd),
+            video_surface: Arc::clone(&pipeline.video_surface),
         };
         Self {
             link,
@@ -512,7 +513,7 @@ impl MirrorSession {
             resize: pipeline.resize_fn(),
             set_volume: pipeline.volume_fn(),
             open_subscreen: Some(open_subscreen),
-            overlay_hwnd: Arc::clone(&pipeline.overlay_hwnd),
+            video_surface: Arc::clone(&pipeline.video_surface),
         };
         Self {
             link,

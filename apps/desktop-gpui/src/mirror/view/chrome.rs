@@ -10,34 +10,42 @@ struct Hint {
 }
 
 impl Render for Hint {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(window.appearance());
+        let overlay_surface = window
+            .root::<MirrorView>()
+            .flatten()
+            .and_then(|view| view.read(cx).overlay_surface());
         let slot = self.bounds.clone();
-        div()
-            .debug_selector(|| "mirror-tooltip".into())
-            .relative()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(argb(p.control_stroke))
-            .bg(argb(p.bg_tertiary))
-            .px(px(9.))
-            .py(px(5.))
-            .text_size(px(12.))
-            .text_color(argb(p.text))
-            .child(self.text.clone())
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        if let Some(slot) = slot {
-                            slot.set(Some(bounds));
-                        }
-                    },
-                    |_, _, _, _| {},
+        crate::mirror::overlay::on_overlay_surface(
+            overlay_surface,
+            div()
+                .debug_selector(|| "mirror-tooltip".into())
+                .relative()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(argb(p.control_stroke))
+                .bg(argb(p.bg_tertiary))
+                .px(px(9.))
+                .py(px(5.))
+                .text_size(px(12.))
+                .text_color(argb(p.text))
+                .child(self.text.clone())
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            if let Some(slot) = slot {
+                                slot.set(Some(bounds));
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
                 )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
+                .into_any_element(),
+        )
     }
 }
 
@@ -129,6 +137,7 @@ impl MirrorView {
         let step = match e.delta {
             ScrollDelta::Lines(lines) => lines.y * 0.02,
             ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 900.,
+            ScrollDelta::Pages(pages) => pages.y * 0.12,
         };
         self.apply_volume(self.volume.gain() + step);
         self.show_volume(cx);

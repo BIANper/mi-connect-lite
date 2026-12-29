@@ -1,10 +1,11 @@
 //! Direct multi-touch `WM_POINTER*` subclass for Windows mirror windows.
 //!
-//! `gpui_platform_windows` 0.3 only enables DirectManipulation for
-//! `PT_TOUCHPAD` and drops `PT_TOUCH` contacts. This subclass forwards direct
-//! touches inside the fitted phone video rectangle straight into the shared
-//! Rust [`mc_mirror::input::TouchTracker`], while leaving controls outside the
-//! video (dock bar, right rail, buttons) and all mouse/touchpad input untouched.
+//! Because mirror video renders through an in-window DirectComposition visual
+//! rather than a separate popup HWND, every `WM_POINTER*` contact lands directly
+//! on the GPUI mirror window. Contacts inside the fitted phone video rectangle
+//! feed the shared Rust [`mc_mirror::input::TouchTracker`] (supporting full
+//! multi-touch), while contacts outside the video rectangle (such as the side
+//! rail) fall through to [`crate::touch::TouchScrollController`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,21 +15,25 @@ use mc_daemon::native_mirror::MirrorInputCommand;
 use mc_mirror::input::{FitRect, PhonePoint, TouchTracker, to_phone_point};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Pointer::{
     GetPointerInfo, POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_INFO,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PT_TOUCH, SetForegroundWindow, WM_KILLFOCUS, WM_NCDESTROY, WM_POINTERCAPTURECHANGED,
-    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
+    PT_PEN, PT_TOUCH, SetForegroundWindow, WM_ACTIVATE, WM_CANCELMODE, WM_KILLFOCUS, WM_NCDESTROY,
+    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_TIMER,
 };
 
 use super::MirrorLink;
+use crate::touch::{DISABLE_TABLET_GESTURES, TouchScrollController, dpi_scale};
 
 const SUBCLASS_ID: usize = 0x4D43_4C02;
 const DUPLICATE_CLICK_WINDOW: Duration = Duration::from_millis(200);
 const DUPLICATE_CLICK_RADIUS_LOGICAL: f32 = 28.0;
+const WA_INACTIVE: usize = 0;
+const WM_POINTERACTIVATE: u32 = 0x024B;
+const PA_ACTIVATE: isize = 1;
+const WM_TABLET_QUERYSYSTEMGESTURESTATUS: u32 = 0x02CC;
 
 /// Returns whether a mouse-down right after a direct touch lift is likely a
 /// duplicate synthesized click for the same contact.
@@ -87,12 +92,19 @@ struct MirrorTouchState {
     tracker: TouchTracker,
     active: Arc<AtomicBool>,
     last_up: Arc<Mutex<Option<(Instant, f32, f32)>>>,
+    chrome_scroll: TouchScrollController,
 }
 
 impl MirrorTouchState {
     fn sync_active(&self) {
         self.active
             .store(!self.tracker.is_empty(), Ordering::Relaxed);
+    }
+
+    fn cancel_everything(&mut self, hwnd: HWND) {
+        send_frame(&self.link, self.tracker.cancel_all());
+        self.sync_active();
+        self.chrome_scroll.cancel_all(hwnd);
     }
 
     fn record_up(&self, hwnd: HWND, screen_pt: POINT) {
@@ -107,14 +119,18 @@ impl MirrorTouchState {
             ));
         }
     }
-}
 
-fn dpi_scale(hwnd: HWND) -> f32 {
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi == 0 {
-        1.0
-    } else {
-        (dpi as f32 / 96.0).max(1.0)
+    fn finish_video_contact(&mut self, hwnd: HWND, host_id: u64, screen_pt: POINT) {
+        let geometry = self.geometry.lock().map(|g| *g).unwrap_or_default();
+        let pt = screen_to_phone(hwnd, screen_pt, geometry, true);
+        let frame = self
+            .tracker
+            .pointer_up(host_id, pt.map(|p| p.x), pt.map(|p| p.y));
+        self.sync_active();
+        if self.tracker.is_empty() {
+            self.record_up(hwnd, screen_pt);
+        }
+        send_frame(&self.link, frame);
     }
 }
 
@@ -122,7 +138,7 @@ fn pointer_touch_info(wparam: WPARAM) -> Option<POINTER_INFO> {
     let pointer_id = (wparam.0 & 0xFFFF) as u32;
     let mut info = POINTER_INFO::default();
     unsafe { GetPointerInfo(pointer_id, &raw mut info) }.ok()?;
-    (info.pointerType == PT_TOUCH).then_some(info)
+    matches!(info.pointerType, PT_TOUCH | PT_PEN).then_some(info)
 }
 
 fn screen_to_phone(
@@ -177,15 +193,35 @@ unsafe extern "system" fn mirror_touch_subclass(
     match msg {
         WM_NCDESTROY => {
             state.active.store(false, Ordering::Relaxed);
+            state.chrome_scroll.stop_fling(hwnd);
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(mirror_touch_subclass), SUBCLASS_ID);
                 drop(Box::from_raw(ptr));
             }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
-        WM_KILLFOCUS => {
-            send_frame(&state.link, state.tracker.cancel_all());
-            state.sync_active();
+        WM_TABLET_QUERYSYSTEMGESTURESTATUS => DISABLE_TABLET_GESTURES,
+        WM_POINTERACTIVATE => {
+            if pointer_touch_info(wparam).is_some() {
+                return LRESULT(PA_ACTIVATE);
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_KILLFOCUS | WM_CANCELMODE => {
+            state.cancel_everything(hwnd);
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) == WA_INACTIVE => {
+            state.cancel_everything(hwnd);
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_TIMER => {
+            if let Some(res) = state
+                .chrome_scroll
+                .handle_message(hwnd, msg, wparam, lparam)
+            {
+                return res;
+            }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
         WM_POINTERDOWN => {
@@ -193,20 +229,27 @@ unsafe extern "system" fn mirror_touch_subclass(
                 return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             };
             let geometry = state.geometry.lock().map(|g| *g).unwrap_or_default();
-            let Some(pt) = screen_to_phone(hwnd, info.ptPixelLocation, geometry, false) else {
-                return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            };
-            if state.tracker.is_empty() {
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
+            if let Some(pt) = screen_to_phone(hwnd, info.ptPixelLocation, geometry, false) {
+                state.chrome_scroll.stop_fling(hwnd);
+                if state.tracker.is_empty() {
+                    unsafe {
+                        let _ = SetForegroundWindow(hwnd);
+                    }
                 }
+                let frame = state
+                    .tracker
+                    .pointer_down(u64::from(info.pointerId), pt.x, pt.y);
+                state.sync_active();
+                send_frame(&state.link, frame);
+                return LRESULT(0);
             }
-            let frame = state
-                .tracker
-                .pointer_down(u64::from(info.pointerId), pt.x, pt.y);
-            state.sync_active();
-            send_frame(&state.link, frame);
-            LRESULT(0)
+            if let Some(res) = state
+                .chrome_scroll
+                .handle_message(hwnd, msg, wparam, lparam)
+            {
+                return res;
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
         WM_POINTERUPDATE => {
             let Some(info) = pointer_touch_info(wparam) else {
@@ -214,6 +257,12 @@ unsafe extern "system" fn mirror_touch_subclass(
             };
             let host_id = u64::from(info.pointerId);
             if !state.tracker.contains(host_id) {
+                if let Some(res) = state
+                    .chrome_scroll
+                    .handle_message(hwnd, msg, wparam, lparam)
+                {
+                    return res;
+                }
                 return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             }
             if info.pointerFlags.0 & POINTER_FLAG_CANCELED.0 != 0 {
@@ -222,16 +271,7 @@ unsafe extern "system" fn mirror_touch_subclass(
                 return LRESULT(0);
             }
             if info.pointerFlags.0 & POINTER_FLAG_INCONTACT.0 == 0 {
-                let geometry = state.geometry.lock().map(|g| *g).unwrap_or_default();
-                let pt = screen_to_phone(hwnd, info.ptPixelLocation, geometry, true);
-                let frame = state
-                    .tracker
-                    .pointer_up(host_id, pt.map(|p| p.x), pt.map(|p| p.y));
-                state.sync_active();
-                if state.tracker.is_empty() {
-                    state.record_up(hwnd, info.ptPixelLocation);
-                }
-                send_frame(&state.link, frame);
+                state.finish_video_contact(hwnd, host_id, info.ptPixelLocation);
                 return LRESULT(0);
             }
             let geometry = state.geometry.lock().map(|g| *g).unwrap_or_default();
@@ -246,18 +286,15 @@ unsafe extern "system" fn mirror_touch_subclass(
             };
             let host_id = u64::from(info.pointerId);
             if !state.tracker.contains(host_id) {
+                if let Some(res) = state
+                    .chrome_scroll
+                    .handle_message(hwnd, msg, wparam, lparam)
+                {
+                    return res;
+                }
                 return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             }
-            let geometry = state.geometry.lock().map(|g| *g).unwrap_or_default();
-            let pt = screen_to_phone(hwnd, info.ptPixelLocation, geometry, true);
-            let frame = state
-                .tracker
-                .pointer_up(host_id, pt.map(|p| p.x), pt.map(|p| p.y));
-            state.sync_active();
-            if state.tracker.is_empty() {
-                state.record_up(hwnd, info.ptPixelLocation);
-            }
-            send_frame(&state.link, frame);
+            state.finish_video_contact(hwnd, host_id, info.ptPixelLocation);
             LRESULT(0)
         }
         WM_POINTERCAPTURECHANGED => {
@@ -267,6 +304,9 @@ unsafe extern "system" fn mirror_touch_subclass(
                 state.sync_active();
                 return LRESULT(0);
             }
+            let _ = state
+                .chrome_scroll
+                .handle_message(hwnd, msg, wparam, lparam);
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
@@ -291,6 +331,7 @@ pub fn install_mirror_touch(
         tracker: TouchTracker::new(),
         active,
         last_up,
+        chrome_scroll: TouchScrollController::new(dpi_scale(hwnd)),
     }));
     let ok = unsafe {
         SetWindowSubclass(

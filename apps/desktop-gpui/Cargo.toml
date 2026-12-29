@@ -21,13 +21,16 @@ headless-tests = ["gpui/test-support"]
 winresource = "0.1"
 
 [dependencies]
-gpui = "0.3"
-gpui_platform = "0.3"
+gpui = { package = "gpui-fast", version = "0.1.25" }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.25", features = ["windows-manifest-provided-by-host"] }
 raw-window-handle = "0.6"
 rfd = "0.18"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Matches `gpui-fast-d3d11`'s `windows-core` version so we can safely downcast
+# the DirectComposition visual `IUnknown` returned by `PlatformSurfaceAttachment::platform_handle`.
+windows-core-gpui = { package = "windows-core", version = "0.62" }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -36,6 +39,7 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D10",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media_Audio",
